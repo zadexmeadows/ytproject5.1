@@ -1,18 +1,23 @@
 'use client';
 
 import {
+  Copy, ArrowRight, ExternalLink, MessagesSquare, MessageCircle, UserRound, UsersRound, Search,
   ArrowLeft,
+  ArrowUpToLine,
+  ArrowDownToLine,
   ArrowUp,
   ArrowDown,
-  ChevronDown,
+  Maximize, Minimize,
   MessageSquare,
+  Radio,
   Pin,
   Star,
   Users,
   X,
   Crosshair,
 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type MouseEvent, useId, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { apiFetch } from '@/lib/api';
 import { clsx } from 'clsx';
 import { PAKISTAN_TIME_ZONE } from '@ytbot/shared';
@@ -25,6 +30,8 @@ import {
 } from '@/lib/format';
 
 export interface ChatFeedMessage {
+  authorId?: string | null;
+  streamId?: string;
   id: string;
   authorName: string;
   authorAvatarUrl?: string | null;
@@ -40,6 +47,7 @@ export interface ChatFeedMessage {
   streamTitle?: string | null;
   stream?: { title?: string | null; videoId?: string | null } | null;
   author?: {
+    id?: string;
     displayName?: string | null;
     avatarUrl?: string | null;
     authorChannelId?: string | null;
@@ -54,7 +62,21 @@ interface ChatMessagePart {
   emojiId?: string | null;
 }
 
+function FocusButton({ active = false, onClick }: { active?: boolean; onClick: () => void }) {
+  return (
+    <button type="button" className={clsx('preview-focus-button', active && 'preview-focus-exit')}
+      aria-label={active ? 'Exit focus mode' : 'Focus mode'}
+      title={active ? 'Exit focus mode (Esc)' : 'Focus mode'} onClick={onClick}>
+      {active ? <Minimize size={16} /> : <Maximize size={16} />}
+    </button>
+  );
+}
+
 interface ChatFeedProps {
+  focusHost?: HTMLElement | null;
+  focusWidget?: React.ReactNode;
+  participantColors?: Map<string, string>;
+  streamName?: string;
   title: string;
   messages: ChatFeedMessage[];
   className?: string;
@@ -63,20 +85,25 @@ interface ChatFeedProps {
   density?: 'normal' | 'tight';
   live?: boolean;
   showHeader?: boolean;
-  ledger?: boolean;
   bodyOverlay?: React.ReactNode;
   rightLabel?: string | undefined;
   emptyText?: string;
   bottomRef?: React.Ref<HTMLDivElement>;
   bodyRef?: React.Ref<HTMLDivElement>;
+  onBodyWheel?: React.WheelEventHandler<HTMLDivElement> | undefined;
   onBodyScroll?: React.UIEventHandler<HTMLDivElement> | undefined;
-  onMessageClick?: ((message: ChatFeedMessage) => void) | undefined;
-  contextButton?: boolean;
+  onInspect?: (message: ChatFeedMessage) => void;
+  onViewContext?: (message: ChatFeedMessage) => void;
+  groupSummary?: HTMLElement | null;
   groupByDate?: boolean;
   groupByOrderWindow?: { hours: number; anchor: string } | undefined;
 }
 
 export function ChatFeed({
+  participantColors,
+  focusHost,
+  focusWidget,
+  streamName,
   title,
   messages,
   className,
@@ -85,48 +112,148 @@ export function ChatFeed({
   density = 'tight',
   live = false,
   showHeader = true,
-  ledger = false,
   bodyOverlay,
   rightLabel,
   emptyText = 'No messages found',
   bottomRef,
   bodyRef,
   onBodyScroll,
-  onMessageClick: inspect,
-  contextButton = false,
+  onBodyWheel,
+  onInspect,
+  onViewContext,
+  groupSummary = null,
   groupByDate = false,
   groupByOrderWindow,
 }: ChatFeedProps) {
+  const [focused, setFocused] = useState(false);
+  const feed = useRef<HTMLElement>(null);
+  const focusDialog = useRef<HTMLDialogElement>(null);
+  const savedTop = useRef<number | null>(null);
+  function toggleFocus() {
+    savedTop.current = feed.current?.querySelector('.app-chat-feed-body')?.scrollTop ?? 0;
+    setFocused(value => !value);
+  }
+  useLayoutEffect(() => {
+    const dialog = focusDialog.current;
+    if (focused) dialog?.showModal();
+    const list = feed.current?.querySelector('.app-chat-feed-body');
+    if (list && savedTop.current !== null) list.scrollTop = savedTop.current;
+    return () => dialog?.close();
+  }, [focused]);
   const [contextId, setContextId] = useState<string | null>(null);
-  const onMessageClick = inspect ?? ((message: ChatFeedMessage) => setContextId(message.id));
-  const pinnedMessages = messages.filter(
+  const [inspected, setInspected] = useState<ChatFeedMessage | null>(null);
+  const { onMessageClick, menu } = useMessageActions(
+    message => {
+      if (focused && onInspect) toggleFocus();
+      (onInspect ?? setInspected)(message);
+    },
+    onViewContext ?? (message => setContextId(message.id)),
+  );
+  const pinnedMessages = live ? messages.filter(
     (message) => normalizeType(message.messageType) === 'PINNED',
-  );
-  const normalMessages = messages.filter(
+  ) : [];
+  const normalMessages = live ? messages.filter(
     (message) => normalizeType(message.messageType) !== 'PINNED',
-  );
+  ) : messages;
   const featuredPinned = pinnedMessages[0];
   const visibleMessages = featuredPinned
     ? [...pinnedMessages.slice(1), ...normalMessages]
     : normalMessages;
   const tight = density === 'tight';
 
+  const inspector = inspected && (
+    <MessageInspector message={inspected} messages={messages} onSelect={setInspected} onClose={() => setInspected(null)} />
+  );
+  const context = contextId && <MessageContext initialId={contextId} close={() => setContextId(null)} />;
+  const content = (
+    <>
+      {bodyOverlay ? (
+        <div className="pointer-events-none absolute inset-0 z-10">{bodyOverlay}</div>
+      ) : null}
+
+      <div
+        ref={bodyRef}
+        onScroll={onBodyScroll}
+        onWheel={onBodyWheel}
+        className={clsx(
+          'app-chat-feed-body overflow-y-auto [overflow-anchor:none]',
+          tight ? 'space-y-1.5 px-2.5 py-2 sm:px-3' : 'space-y-2 px-3 py-3 sm:px-4',
+          !showHeader && (tight ? 'pt-3' : 'pt-4'),
+          bodyClassName,
+        )}
+      >
+        {messages.length > 0 && (groupByOrderWindow || groupByDate) ? (
+          <GroupedMessages
+            groups={groupByOrderWindow
+              ? groupMessagesByOrderWindow(messages, groupByOrderWindow.hours, groupByOrderWindow.anchor)
+              : groupMessagesByDate(messages)}
+            groupSummary={groupSummary}
+            hideStream={Boolean(streamName)}
+            compact={compact}
+            tight={tight}
+            onMessageClick={onMessageClick}
+          />
+        ) : null}
+        {messages.length > 0 && !groupByDate && !groupByOrderWindow ? (
+          <>
+            {featuredPinned ? (
+              <PinnedMessage
+                message={featuredPinned}
+                hideStream={Boolean(streamName)}
+                compact={compact}
+                tight={tight}
+                onClick={event => onMessageClick(featuredPinned, event)}
+              />
+            ) : null}
+            {visibleMessages.map((message) => (
+              <ChatMessageItem
+                key={`${message.id}-${message.capturedAt}`}
+                message={message}
+                participantColor={participantColors?.get(message.authorId || message.author?.id || '')}
+                hideStream={Boolean(streamName)}
+                compact={compact}
+                tight={tight}
+                onClick={event => onMessageClick(message, event)}
+              />
+            ))}
+          </>
+        ) : null}
+        {messages.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-white/10 bg-white/[0.03] px-4 py-8 text-center text-sm text-slate-400">
+            {emptyText}
+          </div>
+        ) : null}
+        <div ref={bottomRef} />
+      </div>
+    </>
+  );
+  const focusButton = <FocusButton onClick={toggleFocus} />;
   return (
-    <section
+    <section ref={feed}
       className={clsx(
-        'app-chat-feed relative overflow-hidden rounded-2xl bg-[#070b12] text-slate-100 shadow-[0_18px_50px_rgba(2,6,23,0.26)]',
+        streamName && 'single-stream',
+        'app-chat-feed relative overflow-hidden rounded-2xl bg-[#090909] text-slate-100 shadow-[0_18px_50px_rgba(0,0,0,0.26)]',
         className,
       )}
     >
       {showHeader ? (
-        <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
+        <div className="feed-heading flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-3">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/12 text-violet-300">
               <MessageSquare size={18} />
             </span>
-            <h2 className="truncate text-lg font-semibold tracking-normal text-white sm:text-xl">
-              {title}
-            </h2>
+            <div className="min-w-0">
+              <h2 className="truncate text-lg font-semibold tracking-normal text-white sm:text-xl">
+                {title}
+              </h2>
+              {streamName && (
+                <div className="feed-stream-name mt-0.5 flex items-center gap-1.5 text-xs">
+                  <Radio size={14} className="shrink-0 text-blue-500" aria-hidden />
+                  <span>Stream</span>
+                  <bdi className="truncate font-semibold" title={streamName}>{streamName}</bdi>
+                </div>
+              )}
+            </div>
             {live ? (
               <span className="inline-flex items-center gap-2 rounded-md bg-red-500/80 px-2.5 py-1 text-[11px] font-semibold uppercase text-white shadow-lg shadow-red-950/30">
                 <span className="h-1.5 w-1.5 rounded-full bg-red-200" />
@@ -141,86 +268,37 @@ export function ChatFeed({
                 {rightLabel}
               </span>
             ) : null}
-            <ChevronDown size={18} className="text-slate-400" />
+            {focusButton}
           </div>
         </div>
       ) : null}
 
-      {bodyOverlay ? (
-        <div className="pointer-events-none absolute inset-0 z-10">{bodyOverlay}</div>
-      ) : null}
-
-      <div
-        ref={bodyRef}
-        onScroll={onBodyScroll}
-        className={clsx(
-          'app-chat-feed-body overflow-y-auto [overflow-anchor:none]',
-          tight ? 'space-y-1.5 px-2.5 py-2 sm:px-3' : 'space-y-2 px-3 py-3 sm:px-4',
-          !showHeader && (tight ? 'pt-3' : 'pt-4'),
-          bodyClassName,
-        )}
-      >
-        {ledger && (
-          <div className="ledger-head" aria-hidden="true">
-            <span>Time</span><span>Stream</span><span className="col-span-2">User</span><span>Message</span>
+      {focusHost && createPortal(focusButton, focusHost)}
+      {focused ? (
+        <dialog ref={focusDialog} className="preview-focus-dialog" aria-label={title + ' focus mode'}
+          onCancel={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (inspected) setInspected(null);
+            else toggleFocus();
+          }}>
+          <div className={clsx('app-chat-feed message-detail preview-focus-feed', streamName && 'single-stream')}>
+            {content}
           </div>
-        )}
-        {messages.length > 0 && groupByOrderWindow ? (
-          <OrderWindowGroupedMessages
-            messages={messages}
-            compact={compact}
-            tight={tight}
-            onMessageClick={onMessageClick}
-            hours={groupByOrderWindow.hours}
-            anchor={groupByOrderWindow.anchor}
-          />
-        ) : null}
-        {messages.length > 0 && groupByDate && !groupByOrderWindow ? (
-          <DateGroupedMessages
-            messages={messages}
-            compact={compact}
-            tight={tight}
-            onMessageClick={onMessageClick}
-          />
-        ) : null}
-        {messages.length > 0 && !groupByDate && !groupByOrderWindow ? (
-          <>
-            {featuredPinned ? (
-              <PinnedMessage
-                message={featuredPinned}
-                compact={compact}
-                tight={tight}
-                onClick={() => onMessageClick(featuredPinned)}
-              />
-            ) : null}
-            {visibleMessages.map((message) => (
-              <ChatMessageItem
-                key={`${message.id}-${message.capturedAt}`}
-                message={message}
-                compact={compact}
-                tight={tight}
-                onClick={onMessageClick ? () => onMessageClick(message) : undefined}
-              />
-            ))}
-          </>
-        ) : null}
-        {messages.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-white/10 bg-white/[0.03] px-4 py-8 text-center text-sm text-slate-400">
-            {emptyText}
-          </div>
-        ) : null}
-        <div ref={bottomRef} />
-      </div>
-      {contextButton && messages[0] && (
-        <button
-          type="button"
-          className="flex w-full items-center justify-center gap-2 border-t border-white/10 py-2.5 text-sm font-medium text-blue-300 hover:bg-blue-500/10"
-          onClick={() => setContextId(messages[0]!.id)}
-        >
-          <MessageSquare size={15} /> View Context
-        </button>
+          {focusWidget && <div className="preview-focus-widget">{focusWidget}</div>}
+          <FocusButton active onClick={toggleFocus} />
+          {menu}
+          {inspector}
+          {context}
+        </dialog>
+      ) : (
+        <>
+          {content}
+          {menu}
+          {inspector && createPortal(inspector, document.body)}
+          {context}
+        </>
       )}
-      {contextId && <MessageContext initialId={contextId} close={() => setContextId(null)} />}
     </section>
   );
 }
@@ -233,13 +311,19 @@ type ContextPage = {
 };
 type Conversation = ContextPage & { center: string; size: number };
 
-function MessageContext({ initialId, close }: { initialId: string; close: () => void }) {
+const DEFAULT_CONTEXT_SIZE = 30;
+
+export function MessageContext({ initialId, close }: { initialId: string; close: () => void }) {
+  const [focused, setFocused] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<Conversation | null>(null);
-  const [count, setCount] = useState('15');
+  const [count, setCount] = useState(String(DEFAULT_CONTEXT_SIZE));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState('');
+  const [matchId, setMatchId] = useState('');
+  const [markAuthor, setMarkAuthor] = useState(true);
   const [back, setBack] = useState<Conversation[]>([]);
   const request = useRef<AbortController | null>(null);
   const position = useRef<'center' | 'before' | 'after'>('center');
@@ -248,11 +332,12 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
   function centerRow() {
     const box = list.current;
     const row = box?.querySelector<HTMLElement>('[aria-current="true"]');
-    if (box && row)
+    if (box && row) {
       box.scrollTop +=
         row.getBoundingClientRect().top -
         box.getBoundingClientRect().top -
         (box.clientHeight - row.offsetHeight) / 2;
+    }
   }
 
   async function load(
@@ -308,7 +393,7 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
     const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     el.showModal();
-    void load(initialId, 15);
+    void load(initialId, DEFAULT_CONTEXT_SIZE);
     return () => {
       request.current?.abort();
       el.close();
@@ -323,11 +408,33 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
     if (position.current === 'before') box.scrollTop += box.scrollHeight - oldHeight.current;
   }, [view]);
 
+  const [inspected, setInspected] = useState<ChatFeedMessage | null>(null);
+  function showAround(message: ChatFeedMessage) {
+    if (!view || busy) return;
+    setInspected(null);
+    if (message.id === view.center) centerRow();
+    else void load(message.id, view.size, 'around', view);
+  }
+  const { onMessageClick, menu } = useMessageActions(
+    message => setInspected({ ...message, stream: view?.stream ?? null }), showAround,
+  );
   const index = view?.messages.findIndex((m) => m.id === view.center) ?? 0;
   const selected = view?.messages[index];
+  const identity = (m: ChatFeedMessage) => m.authorId || m.author?.id || m.authorChannelId;
+  const needle = query.trim().toLowerCase();
+  const hits = needle ? view?.messages.filter(m =>
+    [m.authorName, m.messageText].some(text => text?.toLowerCase().includes(needle))) ?? [] : [];
+  const hitIndex = hits.findIndex(m => m.id === matchId);
+  function jumpMatch(direction: number) {
+    const i = hitIndex < 0 ? (direction > 0 ? 0 : hits.length - 1) : (hitIndex + direction + hits.length) % hits.length;
+    const hit = hits[i];
+    if (!hit) return;
+    setMatchId(hit.id);
+    list.current?.querySelector('[data-message-id="' + hit.id + '"]')?.scrollIntoView({ block: 'center' });
+  }
   const last = view?.messages.at(-1);
   const button =
-    'inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50';
+    'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 px-2 xl:px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50';
 
   return (
     <dialog
@@ -335,43 +442,33 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
       aria-labelledby="context-title"
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        e.stopPropagation();
+        if (inspected) setInspected(null);
+        else if (focused) setFocused(false);
+        else close();
       }}
-      className="m-auto h-[88dvh] w-[min(96vw,960px)] max-w-none overflow-hidden rounded-2xl border border-slate-700 bg-[#0d1422] p-0 text-slate-100 shadow-2xl backdrop:bg-black/70"
+      className="fixed inset-0 m-0 h-[100dvh] max-h-none w-full max-w-none overflow-hidden border-0 bg-[#101010] p-0 text-slate-100"
     >
-      <div className="flex h-full min-w-0 flex-col">
-        <header className="flex items-center gap-3 border-b border-slate-800 p-3 sm:px-5">
-          {back.length > 0 && (
-            <button
-              className={button}
-              disabled={busy}
-              onClick={() => {
-                const prev = back[back.length - 1]!;
-                setBack(back.slice(0, -1));
-                setCount(String(prev.size));
-                setError('');
-                position.current = 'center';
-                setView(prev);
-              }}
-            >
-              <ArrowLeft size={15} /> Back
-            </button>
-          )}
-          <div className="min-w-0 flex-1">
-            <h2 id="context-title" className="font-semibold">
+      <div data-focused={focused} className="context-layout flex h-full min-w-0 flex-col">
+        <header className="context-summary flex flex-wrap items-center gap-2 p-3 text-xs">
+          <div className="context-name min-w-0 flex-1 basis-36">
+            <h2 id="context-title" className="truncate text-sm font-semibold">
               Message Context
             </h2>
-            <p className="truncate text-xs text-slate-400">
-              {view?.stream.title || view?.stream.videoId}
-            </p>
+
           </div>
-          <button aria-label="Close context" className={button} onClick={close}>
-            <X size={18} />
-          </button>
-        </header>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-5">
+          <h3 className="context-label">Stream information</h3>
+          {view && (
+            <div className="context-stream">
+              <Radio size={16} aria-hidden />
+              <span>Stream</span>
+              <bdi>{view.stream.title?.trim() || view.stream.videoId}</bdi>
+            </div>
+          )}
+          {selected && <time className="w-full text-slate-400">{formatDate(selected.capturedAt)}</time>}
+          <h3 className="context-label">Message range</h3>
           <form
-            className="flex items-center gap-2 text-xs"
+            className="flex shrink-0 items-center gap-2 text-xs"
             onSubmit={(e) => {
               e.preventDefault();
               if (view) void load(view.center, Number(count));
@@ -393,59 +490,70 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
               Apply
             </button>
           </form>
-          {view && (
-            <button className={button} onClick={centerRow}>
-              <Crosshair size={14} /> Center selected
-            </button>
+          {view && selected && (
+              <div className="context-counts leading-5 text-slate-400">
+                <div>{index} before · {view.messages.length - index - 1} after</div>
+                <div>{busy ? 'Loading…' : 'Selected message ' + (index + 1) + ' of ' + view.messages.length}</div>
+              </div>
           )}
-        </div>
+          <h3 className="context-label">Search loaded messages</h3>
+          <div className="context-search">
+            <input type="search" value={query} onChange={e => { setQuery(e.target.value); setMatchId(''); }}
+              onKeyDown={e => { if (e.key === 'Enter') jumpMatch(e.shiftKey ? -1 : 1); }}
+              placeholder="Message or username" aria-label="Search loaded context" />
+            {needle && <span>{hitIndex + 1}/{hits.length}</span>}
+            <button className={button} aria-label="Previous match" disabled={!hits.length} onClick={() => jumpMatch(-1)}><ArrowUp size={14}/></button>
+            <button className={button} aria-label="Next match" disabled={!hits.length} onClick={() => jumpMatch(1)}><ArrowDown size={14}/></button>
+          </div>
+          <label className="mt-1 flex items-center gap-2"><input type="checkbox" checked={markAuthor}
+            onChange={e => setMarkAuthor(e.target.checked)} />Highlight selected author</label>
         {error && (
           <div role="alert" className="px-4 py-2 text-sm text-red-300">
             {error}{' '}
             <button
               className="underline"
-              onClick={() => void load(view?.center ?? initialId, view?.size ?? 15)}
+              onClick={() => void load(view?.center ?? initialId, view?.size ?? DEFAULT_CONTEXT_SIZE)}
             >
               Retry
             </button>
           </div>
         )}
-        {view && selected && last && (
-          <>
-            <div className="flex items-center justify-between gap-2 px-3 pb-2 text-xs text-slate-400 sm:px-5">
+        </header>
+        <nav aria-label="Message navigation" className="context-navigation flex flex-wrap items-center gap-2 px-3 pb-2">
+          <div className="context-window-actions" role="group" aria-label="Window controls">
+          {back.length > 0 && (
+            <button
+              className={button + " context-back"}
+              disabled={busy}
+              onClick={() => {
+                const prev = back[back.length - 1]!;
+                setBack(back.slice(0, -1));
+                setCount(String(prev.size));
+                setError('');
+                position.current = 'center';
+                setView(prev);
+              }}
+            >
+              <ArrowLeft size={15} /> Back
+            </button>
+          )}
+
+            <FocusButton active={focused} onClick={() => setFocused(value => !value)} />
+            <button aria-label="Close context" className={button} onClick={close}>
+              <X size={18} />
+            </button>
+          </div>
+          <h3 className="context-label">Navigation</h3>
+          {view && selected && last && (
+            <>
               <button
                 className={button}
                 disabled={busy || !view.hasBefore}
                 onClick={() => void load(view.messages[0]!.id, view.size, 'before', view)}
               >
                 <ArrowUp size={14} />
-                {view.hasBefore ? 'Earlier ' + view.size : 'First saved message'}
+                {view.hasBefore ? 'Earlier ' + view.size : 'At start'}
               </button>
-              <span>
-                {index} before · {view.messages.length - index - 1} after
-              </span>
-            </div>
-            <section className="app-chat-feed min-h-0 flex-1 bg-[#070b12]">
-              <div
-                ref={list}
-                aria-busy={busy}
-                className="app-chat-feed-body h-full overflow-y-auto px-2 sm:px-4 [overflow-anchor:none]"
-              >
-                {view.messages.map((m) => (
-                  <ChatMessageItem
-                    key={m.id}
-                    message={m}
-                    compact
-                    tight
-                    highlighted={m.id === view.center}
-                    onClick={() => {
-                      if (!busy && m.id !== view.center) void load(m.id, view.size, 'around', view);
-                    }}
-                  />
-                ))}
-              </div>
-            </section>
-            <footer className="flex items-center justify-between gap-2 p-3 text-xs text-slate-400 sm:px-5">
               <button
                 className={button}
                 disabled={busy}
@@ -454,11 +562,51 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
                 <ArrowDown size={14} />
                 {view.hasAfter ? 'Later ' + view.size : 'Check for newer'}
               </button>
-              <span className="text-right">
-                {busy ? 'Loading…' : formatDate(selected.capturedAt)}
-              </span>
-            </footer>
-          </>
+              <button
+                className={button}
+                title="First loaded message"
+                aria-label="First loaded message"
+                onClick={() => list.current?.scrollTo({ top: 0 })}
+              >
+                <ArrowUpToLine size={15} /><span className="hidden lg:inline">First loaded</span>
+              </button>
+              <button
+                className={button}
+                title="Last loaded message"
+                aria-label="Last loaded message"
+                onClick={() => list.current?.scrollTo({ top: list.current.scrollHeight })}
+              >
+                <ArrowDownToLine size={15} /><span className="hidden lg:inline">Last loaded</span>
+              </button>
+              <button className={button} onClick={centerRow} aria-label="Center selected" title="Center selected">
+                <Crosshair size={14} />
+                <span className="hidden lg:inline">Center selected</span>
+              </button>
+            </>
+          )}
+        </nav>
+        {view && selected && last && (
+          <section className="app-chat-feed message-detail single-stream mx-auto min-h-0 w-full flex-1 bg-[#090909]">
+            <div
+              ref={list}
+              aria-busy={busy}
+              className="app-chat-feed-body h-full space-y-1.5 overflow-y-auto [overflow-anchor:none]"
+            >
+              {view.messages.map((m) => (
+                <ChatMessageItem
+                  key={m.id}
+                  message={m}
+                  hideStream
+                  compact
+                  tight
+                  highlighted={m.id === view.center}
+                  sameAuthor={Boolean(markAuthor && identity(selected) && identity(m) === identity(selected))}
+                  found={Boolean(needle && matchId === m.id)}
+                  onClick={event => onMessageClick(m, event)}
+                />
+              ))}
+            </div>
+          </section>
         )}
         {!view && busy && (
           <p role="status" className="m-auto text-sm text-slate-400">
@@ -466,81 +614,53 @@ function MessageContext({ initialId, close }: { initialId: string; close: () => 
           </p>
         )}
       </div>
+      {menu}
+      {inspected && view && (
+        <MessageInspector message={inspected} messages={view.messages}
+          onSelect={message => setInspected({ ...message, stream: view.stream })}
+          onViewContext={showAround} onClose={() => setInspected(null)} />
+      )}
     </dialog>
   );
 }
 
-function DateGroupedMessages({
-  messages,
+function GroupedMessages({
+  groups,
+  hideStream,
+  groupSummary,
   compact,
   tight,
   onMessageClick,
 }: {
-  messages: ChatFeedMessage[];
+  groups: Array<{ key: string; label: string; messages: ChatFeedMessage[] }>;
+  groupSummary: HTMLElement | null;
+  hideStream: boolean;
   compact: boolean;
   tight: boolean;
-  onMessageClick?: ((message: ChatFeedMessage) => void) | undefined;
+  onMessageClick: (message: ChatFeedMessage, event: MouseEvent<HTMLElement>) => void;
 }) {
-  const groups = groupMessagesByDate(messages);
-
   return (
     <div className={clsx(tight ? 'space-y-3' : 'space-y-4')}>
-      {groups.map((group) => (
+      {groups.map((group, index) => (
         <section key={group.key} className="space-y-1.5">
-          <div className="sticky top-0 z-[1] flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0d1320]/95 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-300 shadow-lg shadow-black/20 backdrop-blur">
-            <span>{group.label}</span>
-            <span className="text-slate-500">{formatNumber(group.messages.length)} messages</span>
-          </div>
+          {index === 0 && groupSummary ? createPortal(
+            <span>Newest group · {group.label} · {formatNumber(group.messages.length)} messages</span>,
+            groupSummary,
+          ) : (
+            <div className="feed-group sticky top-0 z-[1] flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-white/10 bg-[#101010]/95 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-300 shadow-lg shadow-black/20 backdrop-blur">
+              <span>{group.label}</span>
+              <span className="text-slate-500">{formatNumber(group.messages.length)} messages</span>
+            </div>
+          )}
           <div className="space-y-1.5">
             {group.messages.map((message) => (
               <ChatMessageItem
                 key={`${message.id}-${message.capturedAt}`}
                 message={message}
+                hideStream={hideStream}
                 compact={compact}
                 tight={tight}
-                onClick={onMessageClick ? () => onMessageClick(message) : undefined}
-              />
-            ))}
-          </div>
-        </section>
-      ))}
-    </div>
-  );
-}
-
-function OrderWindowGroupedMessages({
-  messages,
-  compact,
-  tight,
-  onMessageClick,
-  hours,
-  anchor,
-}: {
-  messages: ChatFeedMessage[];
-  compact: boolean;
-  tight: boolean;
-  onMessageClick?: ((message: ChatFeedMessage) => void) | undefined;
-  hours: number;
-  anchor: string;
-}) {
-  const groups = groupMessagesByOrderWindow(messages, hours, anchor);
-
-  return (
-    <div className={clsx(tight ? 'space-y-3' : 'space-y-4')}>
-      {groups.map((group) => (
-        <section key={group.key} className="space-y-1.5">
-          <div className="sticky top-0 z-[1] flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-white/10 bg-[#0d1320]/95 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-300 shadow-lg shadow-black/20 backdrop-blur">
-            <span>{group.label}</span>
-            <span className="text-slate-500">{formatNumber(group.messages.length)} messages</span>
-          </div>
-          <div className="space-y-1.5">
-            {group.messages.map((message) => (
-              <ChatMessageItem
-                key={`${message.id}-${message.capturedAt}`}
-                message={message}
-                compact={compact}
-                tight={tight}
-                onClick={onMessageClick ? () => onMessageClick(message) : undefined}
+                onClick={event => onMessageClick(message, event)}
               />
             ))}
           </div>
@@ -552,11 +672,13 @@ function OrderWindowGroupedMessages({
 
 function PinnedMessage({
   message,
+  hideStream,
   compact,
   tight,
   onClick,
 }: {
-  onClick: () => void;
+  onClick: (event: MouseEvent<HTMLElement>) => void;
+  hideStream: boolean;
   message: ChatFeedMessage;
   compact: boolean;
   tight: boolean;
@@ -564,7 +686,7 @@ function PinnedMessage({
   return (
     <div
       className={clsx(
-        'rounded-xl bg-violet-500/10 shadow-inner shadow-violet-950/30',
+        'feed-pinned rounded-xl bg-violet-500/10 shadow-inner shadow-violet-950/30',
         tight ? 'px-3 py-2' : 'px-4 py-3',
       )}
     >
@@ -577,7 +699,7 @@ function PinnedMessage({
         <Pin size={tight ? 15 : 18} />
         Pinned
       </div>
-      <ChatMessageItem message={message} compact={compact} tight={tight} pinned onClick={onClick} />
+      <ChatMessageItem message={message} compact={compact} tight={tight} hideStream={hideStream} pinned onClick={onClick} />
     </div>
   );
 }
@@ -588,26 +710,38 @@ function ChatMessageItem({
   tight,
   pinned = false,
   highlighted = false,
+  sameAuthor = false,
+  found = false,
+  participantColor,
+  hideStream = false,
   onClick,
 }: {
   highlighted?: boolean;
+  sameAuthor?: boolean;
+  found?: boolean;
+  participantColor?: string | undefined;
+  hideStream?: boolean;
   message: ChatFeedMessage;
   compact: boolean;
   tight: boolean;
   pinned?: boolean;
-  onClick?: (() => void) | undefined;
+  onClick?: ((event: MouseEvent<HTMLElement>) => void) | undefined;
 }) {
   const messageType = normalizeType(message.messageType);
   const isSuperChat = messageType === 'SUPERCHAT';
   const Component = onClick ? 'button' : 'div';
   const authorName = message.authorName || message.author?.displayName || 'System';
   const avatarUrl = message.author?.avatarUrl ?? message.authorAvatarUrl;
-  const streamLabel = getStreamLabel(message);
+  const streamLabel = hideStream ? '' : getStreamLabel(message);
 
   return (
     <Component
+      aria-haspopup="dialog"
       data-message-id={message.id}
       data-kind={messageType}
+      data-same-author={sameAuthor || undefined}
+      data-found={found || undefined}
+      style={participantColor ? { '--participant': participantColor } as React.CSSProperties : undefined}
       aria-current={highlighted ? 'true' : undefined}
       type={onClick ? 'button' : undefined}
       onClick={onClick}
@@ -632,24 +766,26 @@ function ChatMessageItem({
             tight ? 'gap-x-2' : 'gap-x-3 gap-y-1',
           )}
         >
-          <span
-            className={clsx(tight ? 'text-xs' : 'text-sm', 'chat-entry-time text-slate-400')}
-            title={formatDate(message.capturedAt)}
-          >
-            {formatChatTime(message.capturedAt)}
-          </span>
-          {streamLabel && (
+          <span className="chat-stamp contents">
             <span
-              className={clsx(
-                'chat-entry-source truncate',
-                streamColor(message.stream?.videoId || message.videoId || streamLabel),
-              )}
-              title={streamLabel}
+              className={clsx(tight ? 'text-xs' : 'text-sm', 'chat-entry-time text-slate-400')}
+              title={formatDate(message.capturedAt)}
             >
-              <span className="sr-only">Stream </span>
-              <bdi>{streamLabel}</bdi>
+              {formatChatTime(message.capturedAt)}
             </span>
-          )}
+            {streamLabel && (
+              <span
+                className={clsx(
+                  'chat-entry-source truncate',
+                  streamColor(message.stream?.videoId || message.videoId || streamLabel),
+                )}
+                title={streamLabel}
+              >
+                <span className="sr-only">Stream </span>
+                <bdi>{streamLabel}</bdi>
+              </span>
+            )}
+          </span>
           <span className="chat-entry-author contents">
             <span
               title={authorName}
@@ -734,10 +870,12 @@ function Avatar({
   tight: boolean;
 }) {
   const size = tight ? 'h-7 w-7' : compact ? 'h-8 w-8' : 'h-9 w-9';
-  if (url) {
+  const [failedUrl, setFailedUrl] = useState<string>();
+  if (url && failedUrl !== url) {
     return (
       <img
         src={url}
+        onError={() => setFailedUrl(url)}
         alt=""
         className={clsx(size, 'rounded-full object-cover ring-1 ring-white/10')}
       />
@@ -751,7 +889,7 @@ function Avatar({
         'flex items-center justify-center rounded-full bg-gradient-to-br from-slate-600 to-slate-700 text-sm font-semibold text-white ring-1 ring-white/10',
       )}
     >
-      {name.trim().charAt(0).toUpperCase() || '?'}
+      {Array.from(name.trim().replace(/^@/, ''))[0]?.toUpperCase() || '?'}
     </span>
   );
 }
@@ -963,4 +1101,277 @@ function badgeTypes(rawBadges: unknown) {
 
 function systemMessageText(type: string) {
   return type === 'SYSTEM' ? 'System message' : '';
+}
+
+export function MessageInspector({ message, onClose, messages, onSelect, onViewContext }: {
+  message: ChatFeedMessage;
+  onViewContext?: (message: ChatFeedMessage) => void;
+  onClose: () => void;
+  messages: ChatFeedMessage[];
+  onSelect: (message: ChatFeedMessage) => void;
+}) {
+  const [context, setContext] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [focusHost, setFocusHost] = useState<HTMLSpanElement | null>(null);
+  const titleId = useId();
+  const panel = useRef<HTMLElement>(null);
+  const showContext = () => onViewContext ? onViewContext(message) : setContext(true);
+  const channelId = message.authorChannelId || message.author?.authorChannelId;
+  const authorId = message.authorId || message.author?.id;
+  const videoId = message.videoId || message.stream?.videoId;
+  const channelUrl = getPublicChannelUrl(message);
+  const badges = getVisibleBadges(message);
+  const index = messages.findIndex(row => row.id === message.id);
+  const previous = index > 0 ? messages[index - 1] : undefined;
+  const next = index >= 0 ? messages[index + 1] : undefined;
+  const username = message.authorName || message.author?.displayName;
+  const [summary, setSummary] = useState<{ total: number; tracked: boolean } | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setSummary(null);
+    if (authorId) void apiFetch<{ total: number; tracked: boolean }>('/users/' + authorId + '/summary')
+      .then(data => { if (active) setSummary(data); }).catch(() => {});
+    return () => { active = false; };
+  }, [authorId]);
+  async function track() {
+    setSaving(true);
+    try {
+      await apiFetch('/users/updates', { method: 'POST', body: JSON.stringify({ authorId }) });
+      if (panel.current?.dataset.author === authorId) setSummary(old => old && ({ ...old, tracked: true }));
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : 'Could not add participant');
+    } finally { setSaving(false); }
+  }
+  const copyText = message.messageText || getMessageParts(message).map(p => p.alt || p.text).join('');
+
+  useEffect(() => {
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !context && !document.querySelector('dialog[open]')) onClose();
+    }
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [context, onClose]);
+
+  useEffect(() => {
+    setFeedback('');
+  }, [message.id]);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(''), 2000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
+  async function copy(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback(label + ' copied');
+    } catch {
+      setFeedback('Select the text and press Ctrl+C to copy.');
+    }
+  }
+
+  return (
+    <aside ref={panel} data-author={authorId} tabIndex={-1} aria-labelledby={titleId} className="message-inspector">
+      <header>
+        <MessageCircle size={17} className="text-blue-600 dark:text-blue-400" />
+        <h2 id={titleId} className="mr-auto text-sm font-semibold">Message Inspector</h2>
+        <span ref={setFocusHost} />
+        <button aria-label="Previous message" title="Previous message" disabled={!previous}
+          onClick={() => previous && onSelect(previous)}><ArrowUp size={16} /></button>
+        <button aria-label="Next message" title="Next message" disabled={!next}
+          onClick={() => next && onSelect(next)}><ArrowDown size={16} /></button>
+        <span className="mx-1 h-4 border-l border-slate-200 dark:border-slate-700" />
+        <button aria-label="Close inspector" title="Close (Esc)" onClick={onClose}><X size={17} /></button>
+      </header>
+      <div className="min-h-0 overflow-y-auto" key={message.id}>
+        <div className="px-3 pb-4 pt-3">
+          <ChatFeed
+            title="Selected message"
+            streamName={getStreamLabel(message)}
+            focusHost={focusHost}
+            className="inspector-preview mb-3"
+            messages={[message]}
+            compact
+            showHeader={false}
+            onInspect={() => panel.current?.focus()}
+            onViewContext={showContext}
+          />
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="inspector-primary flex-auto disabled:cursor-default disabled:opacity-40"
+              disabled={!username} onClick={() => username && copy(username, 'Username')}>
+              <Copy size={14} /> Copy username
+            </button>
+            <button type="button" className="inspector-secondary flex-auto" disabled={!copyText} onClick={() => copy(copyText, 'Message')}>
+              <Copy size={14} /> Copy message
+            </button>
+          </div>
+          <div role="status" className="inspector-muted text-xs empty:hidden mt-2">{feedback}</div>
+        </div>
+        <dl className="inspector-details">
+          <dt><UserRound size={14} />Participant</dt>
+          <dd className="flex flex-wrap items-center gap-1.5">
+            <bdi className="min-w-0 font-medium">{username || 'System'}</bdi>
+            {channelUrl && (
+              <a href={channelUrl} target="_blank" rel="noreferrer" title="Open YouTube Channel"
+                aria-label="Open YouTube Channel" className="inspector-channel">
+                <ExternalLink size={15} />
+              </a>
+            )}
+            {badges.map(badge => <span key={badge} className="rounded bg-violet-500/10 px-1.5 py-0.5 text-xs">{badge}</span>)}
+          </dd>
+          {authorId && <><dt>Total messages</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              {summary ? formatNumber(summary.total) : '—'}
+              <button className="inspector-secondary text-xs" disabled={saving || summary?.tracked} onClick={track}>
+                {summary?.tracked ? 'In Users Update' : saving ? 'Adding…' : 'Add to Users Update'}
+              </button>
+            </dd></>}
+          <dt>Captured</dt>
+          <dd><time dateTime={message.capturedAt}>{formatDate(message.capturedAt)}</time></dd>
+          <dt><Radio size={14} />Stream</dt>
+          <dd>
+            <span className="font-medium">{getStreamLabel(message) || 'Unavailable'}</span>
+            {videoId && getStreamLabel(message) !== videoId && <span className="inspector-muted ml-2 select-all text-xs">{videoId}</span>}
+          </dd>
+          <dt><UserRound size={14} />Channel ID</dt>
+          <dd className="flex items-center gap-1">
+            {channelId ? (
+              <>
+                <code className="select-all break-all text-xs" title="Channel ID confirmed">{channelId}</code>
+                <button className="inspector-icon" aria-label="Copy channel ID" title="Copy channel ID"
+                  onClick={() => copy(channelId, 'Channel ID')}><Copy size={13} /></button>
+              </>
+            ) : <span className="inspector-muted">Unavailable</span>}
+          </dd>
+        </dl>
+        {authorId && (
+          <a className="inspector-profile" href={'/users?authorId=' + encodeURIComponent(authorId)}>
+            <UsersRound size={15} /> View in User Intelligence <ArrowRight size={15} className="ml-auto" />
+          </a>
+        )}
+      </div>
+      {context && <MessageContext initialId={message.id} close={() => setContext(false)} />}
+    </aside>
+  );
+}
+
+function getVisibleBadges(message: ChatFeedMessage) {
+  if (!Array.isArray(message.badges)) return [];
+  const labels = new Set<string>();
+
+  for (const badge of message.badges) {
+    if (!isRecord(badge)) continue;
+    const label = typeof badge.label === 'string' && badge.label.trim() ? badge.label.trim() : null;
+    const type = typeof badge.type === 'string' && badge.type.trim() ? badge.type.trim() : null;
+    if (label) labels.add(label);
+    else if (type) labels.add(type.charAt(0).toUpperCase() + type.slice(1));
+  }
+
+  return Array.from(labels);
+}
+
+function getPublicChannelUrl(message: ChatFeedMessage) {
+  const id = message.authorChannelId || message.author?.authorChannelId;
+  if (id) return 'https://www.youtube.com/channel/' + encodeURIComponent(id);
+  if (!isRecord(message.rawPayload)) return youtubeHandleUrl(message.authorName);
+  const rawAuthorUrl = message.rawPayload.rawAuthorUrl;
+  if (typeof rawAuthorUrl !== 'string' || !rawAuthorUrl.trim())
+    return youtubeHandleUrl(message.authorName);
+
+  try {
+    const parsed = new URL(rawAuthorUrl, 'https://www.youtube.com');
+    const host = parsed.hostname.replace(/^www\./, '');
+    const isYoutube = host === 'youtube.com' || host === 'm.youtube.com';
+    const isChannelPath =
+      parsed.pathname.startsWith('/channel/') ||
+      parsed.pathname.startsWith('/@') ||
+      parsed.pathname.startsWith('/c/') ||
+      parsed.pathname.startsWith('/user/');
+
+    if (!isYoutube || !isChannelPath) return youtubeHandleUrl(message.authorName);
+    return `https://www.youtube.com${parsed.pathname}`;
+  } catch {
+    return youtubeHandleUrl(message.authorName);
+  }
+}
+
+function youtubeHandleUrl(authorName: string) {
+  if (!authorName.trim().startsWith('@')) return null;
+  const handle = authorName.trim().replace(/^@+/, '');
+  if (!handle) return null;
+  return `https://www.youtube.com/@${encodeURIComponent(handle)}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function useMessageActions(
+  inspect: (message: ChatFeedMessage) => void,
+  context: (message: ChatFeedMessage) => void,
+) {
+  const [choice, setChoice] = useState<{ message: ChatFeedMessage; x: number; top: number; bottom: number } | null>(null);
+  const ref = useRef<HTMLDialogElement>(null);
+
+  function onMessageClick(message: ChatFeedMessage, event: MouseEvent<HTMLElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    setChoice({
+      message,
+      x: event.detail ? event.clientX : rect.left + rect.width / 2,
+      top: rect.top,
+      bottom: rect.bottom,
+    });
+  }
+
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog || !choice) return;
+    dialog.showModal();
+    function position() {
+      if (!dialog || !choice) return;
+      const { offsetWidth: width, offsetHeight: height } = dialog;
+      const top = choice.bottom + 5 + height <= window.innerHeight - 8
+        ? choice.bottom + 5 : choice.top - height - 5;
+      dialog.style.left = Math.max(8, Math.min(choice.x - width / 2, window.innerWidth - width - 8)) + 'px';
+      dialog.style.top = Math.max(8, Math.min(top, window.innerHeight - height - 8)) + 'px';
+    }
+    position();
+    window.addEventListener('resize', position);
+    return () => {
+      window.removeEventListener('resize', position);
+      dialog.close();
+    };
+  }, [choice]);
+
+  function dismiss() {
+    ref.current?.close();
+    setChoice(null);
+  }
+
+  const menu = choice && (
+    <dialog ref={ref} className="message-actions" aria-label="Message actions"
+      onCancel={event => { event.preventDefault(); event.stopPropagation(); dismiss(); }}
+      onKeyDown={event => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }}
+      onClick={event => { if (event.target === event.currentTarget) dismiss(); }}>
+      <div className="flex items-center gap-1">
+        <button type="button" onClick={() => { dismiss(); inspect(choice.message); }}>
+          <Search size={14} /> Inspector
+        </button>
+        <button type="button" onClick={() => { dismiss(); context(choice.message); }}>
+          <MessagesSquare size={14} /> Context
+        </button>
+        <button type="button" aria-label="Close message actions" title="Close" onClick={dismiss}>
+          <X size={14} />
+        </button>
+      </div>
+    </dialog>
+  );
+  return { onMessageClick, menu };
 }

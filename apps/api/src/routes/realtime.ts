@@ -11,10 +11,9 @@ realtimeRouter.get('/events', async (req, res) => {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no'
   });
-  res.write('\n');
 
   const subscriber = createRedisConnection();
-  await subscriber.subscribe(REALTIME_CHANNEL);
+
 
   const keepAlive = setInterval(() => {
     res.write(`event: ping\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
@@ -25,9 +24,16 @@ realtimeRouter.get('/events', async (req, res) => {
     res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   });
 
-  req.on('close', async () => {
+  res.on('close', () => {
     clearInterval(keepAlive);
-    await subscriber.unsubscribe(REALTIME_CHANNEL);
     subscriber.disconnect();
   });
+  // Reopening the SSE connection triggers a fresh database snapshot in the browser.
+  subscriber.once('reconnecting', () => res.end());
+  try {
+    await subscriber.subscribe(REALTIME_CHANNEL);
+    if (!res.destroyed) res.write(': ready\n\n');
+  } catch {
+    res.end();
+  }
 });

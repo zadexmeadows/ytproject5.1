@@ -1,14 +1,16 @@
 'use client';
 
+import './profile.css';
+
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { Download, Plus, Search, X } from 'lucide-react';
+import { RefreshCw, Download, Plus, Search, X, MessagesSquare, History, ExternalLink, Radio, Clock3, CalendarDays, UserRoundSearch, type LucideIcon } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { DashboardShell } from '@/components/DashboardShell';
 import { PageHeader } from '@/components/PageHeader';
 import { Panel, PanelHeader } from '@/components/Panel';
 import { Button } from '@/components/Button';
 import { apiFetch } from '@/lib/api';
-import { PAKISTAN_TIME_ZONE } from '@ytbot/shared';
+import { PAKISTAN_TIME_ZONE, SESSION_GAP_MINUTES } from '@ytbot/shared';
 import { formatDate, formatNumber } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import { ChatFeed } from '@/components/ChatFeed';
@@ -29,7 +31,6 @@ interface Intelligence {
   totalMessages: number;
   firstSeen: string | null;
   lastSeen: string | null;
-  mostUsedWords: Array<{ word: string; count: number }>;
   messages: Array<{
     id: string;
     authorName: string;
@@ -49,7 +50,7 @@ interface Intelligence {
 }
 
 type ChatMessage = Intelligence['messages'][number];
-type ViewMode = 'messages' | 'sessions';
+type ViewMode = 'profile' | 'messages' | 'sessions';
 
 interface ConversationSession {
   sessionNumber: number;
@@ -58,6 +59,8 @@ interface ConversationSession {
   streamTitle: string | null;
   startAt: string;
   endAt: string;
+  // Participant replies can follow the primary user's last message without extending the gap.
+  messagesThrough?: string;
   durationSeconds: number;
   totalMessages: number;
   preview: string | null;
@@ -72,6 +75,7 @@ const TIME_FILTERS = [
   { value: 'all', label: 'All time' }
 ] as const;
 
+const SESSION_GAP_MS = SESSION_GAP_MINUTES * 60 * 1000;
 const SESSION_PAGE_SIZE = 25;
 const SESSION_MESSAGE_PAGE_SIZE = 200;
 const INTELLIGENCE_MESSAGE_PAGE_SIZE = 500;
@@ -105,7 +109,8 @@ function UsersContent() {
   const [messageTotal, setMessageTotal] = useState(0);
   const [loadingIntelligenceMessages, setLoadingIntelligenceMessages] = useState(false);
   const [loadingMoreIntelligenceMessages, setLoadingMoreIntelligenceMessages] = useState(false);
-  const [view, setView] = useState<ViewMode>('messages');
+  const [view, setView] = useState<ViewMode>('profile');
+  const [showResults, setShowResults] = useState(false);
   const [searching, setSearching] = useState(false);
   const [loadingIntel, setLoadingIntel] = useState(false);
   const [sessions, setSessions] = useState<ConversationSession[]>([]);
@@ -117,6 +122,15 @@ function UsersContent() {
   const [sessionMessageTotal, setSessionMessageTotal] = useState(0);
   const [sessionMessagePage, setSessionMessagePage] = useState(1);
   const [loadingSessionMessages, setLoadingSessionMessages] = useState(false);
+  const [sessionSuperseded, setSessionSuperseded] = useState(false);
+  const [refreshUntil, setRefreshUntil] = useState(0);
+  const latestSession = view === 'sessions' && openSession === sessions[0] && !sessionSuperseded
+    ? openSession : null;
+  const canRefreshSession = Boolean(latestSession) && Date.now() < refreshUntil;
+  const sessionRequest = useRef(0);
+  const [focusHost, setFocusHost] = useState<HTMLSpanElement | null>(null);
+  const [groupSummary, setGroupSummary] = useState<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
   const [sessionParticipants, setSessionParticipants] = useState<ChatAuthor[]>([]);
   const [sessionQ, setSessionQ] = useState('');
   const [sessionUserResults, setSessionUserResults] = useState<ChatAuthor[]>([]);
@@ -142,7 +156,8 @@ function UsersContent() {
           setView('sessions');
           await loadSessions(data.authors[0] ?? null, 'all', 1, false);
         }
-        await loadAuthors(data.authors, 'all', '', orderFilter);
+        setAvailableStreams(data.streams);
+        setIntel({ ...data, messages: [] });
       })
       .catch(() => pushToast('Could not open this user’s conversations', 'error'))
       .finally(() => setLoadingIntel(false));
@@ -154,6 +169,7 @@ function UsersContent() {
     try {
       const data = await apiFetch<{ users: ChatAuthor[] }>(`/users/search?q=${encodeURIComponent(q)}`);
       setUsers(data.users);
+      setShowResults(true);
     } catch {
       pushToast('Could not search users', 'error');
     } finally {
@@ -165,7 +181,8 @@ function UsersContent() {
     nextUsers: ChatAuthor[],
     nextTimeFilter = timeFilter,
     requestedStreamId = streamFilter,
-    nextOrderFilter = orderFilter
+    nextOrderFilter = orderFilter,
+    includeMessages = view === 'messages',
   ) {
     intelligenceOrderAnchor.current = getNextOrderWindowAnchor(nextOrderFilter);
     setDisplayOrderAnchor(intelligenceOrderAnchor.current);
@@ -199,7 +216,12 @@ function UsersContent() {
           }).toString()}`)
         : allData;
       setIntel({ ...data, messages: [] });
-      await loadIntelligenceMessagePage(nextUsers, nextTimeFilter, nextOrderFilter, effectiveStreamId, 1, false);
+      if (includeMessages) {
+        await loadIntelligenceMessagePage(nextUsers, nextTimeFilter, nextOrderFilter, effectiveStreamId, 1, false);
+      } else {
+        setMessagePage(1);
+        setMessageTotal(0);
+      }
     } catch {
       pushToast('Could not load user intelligence', 'error');
     } finally {
@@ -264,7 +286,7 @@ function UsersContent() {
     if (!author) {
       setSessions([]);
       setSessionsTotal(0);
-      setOpenSession(null);
+      closeSession();
       return;
     }
 
@@ -290,7 +312,7 @@ function UsersContent() {
       setSessionsTotal(data.totalSessions);
       setSessionsPage(page);
       if (!append) {
-        setOpenSession(null);
+        closeSession();
         setSessionMessages([]);
         setSessionMessageTotal(0);
         setSessionParticipants([]);
@@ -302,39 +324,156 @@ function UsersContent() {
     }
   }
 
+  useEffect(() => {
+    if (!latestSession || !primaryUser) return;
+    let cancelled = false;
+    let timer: number;
+    let retryDelay = 3000;
+
+    // A new primary message may have extended the gap since the last manual refresh.
+    // Recheck only the boundary, leaving the displayed messages untouched.
+    async function checkExpiry(session: ConversationSession, authorId: string) {
+      setRefreshUntil(0);
+      try {
+        const updated = await refreshSessionBounds(session, authorId);
+        if (cancelled || !updated) return;
+        schedule(updated);
+      } catch {
+        if (cancelled) return;
+        timer = window.setTimeout(() => void checkExpiry(session, authorId), retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 60000);
+      }
+    }
+
+    const authorId = primaryUser.id;
+    function schedule(session: ConversationSession) {
+      retryDelay = 3000;
+      const deadline = Date.parse(session.endAt) + SESSION_GAP_MS;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      setRefreshUntil(deadline);
+      timer = window.setTimeout(() => void checkExpiry(session, authorId), remaining);
+    }
+
+    if (Date.parse(latestSession.endAt) + SESSION_GAP_MS > Date.now()) {
+      schedule(latestSession);
+    } else {
+      void checkExpiry(latestSession, authorId);
+    }
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [latestSession, primaryUser, streamFilter]);
+
+  function closeSession() {
+    setRefreshUntil(0);
+    sessionRequest.current++;
+    setLoadingSessionMessages(false);
+    setOpenSession(null);
+  }
+
+  async function refreshSessionBounds(session: ConversationSession, authorId: string) {
+    // Anchor the server's grouping at the original start, even for a rolling date filter.
+    const params = new URLSearchParams({ authorId, from: session.startAt, pageSize: '1' });
+    // A newer session on another stream also supersedes this one.
+    const result = await apiFetch<{ sessions: ConversationSession[] }>(
+      '/users/sessions?' + params.toString(), { cache: 'no-store' }
+    );
+    const match = result.sessions[0];
+    if (!match || match.streamId !== session.streamId || match.startAt !== session.startAt) return null;
+    return { ...match, sessionNumber: session.sessionNumber };
+  }
+
   async function loadSessionMessages(
     session: ConversationSession | null = openSession,
     participants = sessionParticipants,
     page = 1,
     append = false,
+    refresh = false,
   ) {
-    if (!primaryUser || !session) return;
+    if (!primaryUser || !session || (refresh && (!canRefreshSession || Date.now() >= refreshUntil))) return;
 
+    const snapshotTime = Date.now();
+    const request = ++sessionRequest.current;
     setLoadingSessionMessages(true);
     try {
+      const current = refresh ? await refreshSessionBounds(session, primaryUser.id) : session;
+      if (request !== sessionRequest.current) return;
+      if (!current) {
+        setSessionSuperseded(true);
+        return;
+      }
+      if (refresh && Date.parse(current.endAt) + SESSION_GAP_MS <= Date.now()) {
+        setRefreshUntil(0);
+        return;
+      }
+      // Freeze the same inclusive cutoff for every page and for subsequent participant changes.
+      if (refresh) {
+        current.messagesThrough = new Date(Math.max(snapshotTime, Date.parse(current.endAt))).toISOString();
+      }
       const authorIds = uniqueAuthors([primaryUser, ...participants]).map((user) => user.id).join(',');
       const params = new URLSearchParams({
         authorIds,
-        streamId: session.streamId,
-        from: session.startAt,
-        to: session.endAt,
-        page: String(page),
+        streamId: current.streamId,
+        from: current.startAt,
+        to: current.messagesThrough ?? current.endAt,
         pageSize: String(SESSION_MESSAGE_PAGE_SIZE)
       });
-      const data = await apiFetch<{
-        messages: ChatMessage[];
-        total: number;
-        page: number;
-        pageSize: number;
-      }>(`/users/session-messages?${params.toString()}`);
-
-      setSessionMessages((current) => (append ? [...current, ...data.messages] : data.messages));
-      setSessionMessageTotal(data.total);
-      setSessionMessagePage(page);
+      const messages: ChatMessage[] = [];
+      if (refresh) params.set("after", session.messagesThrough ?? session.endAt);
+      let total = 0;
+      // Refresh through the last page so the newest messages are visible in long sessions.
+      for (;;) {
+        params.set('page', String(page));
+        const data = await apiFetch<{ messages: ChatMessage[]; total: number; hasMore: boolean }>(
+          '/users/session-messages?' + params.toString(), { cache: 'no-store' }
+        );
+        if (request !== sessionRequest.current) return;
+        messages.push(...data.messages);
+        total = data.total;
+        if (!refresh || !data.hasMore) break;
+        page++;
+      }
+      const merged = new Map((refresh || append ? sessionMessages : []).map(row => [row.id, row]));
+      for (const row of messages) merged.set(row.id, row);
+      // A delayed journal write can arrive behind the cutoff. Reconcile IDs only on a count mismatch.
+      if (refresh && total !== sessionMessageTotal + messages.length) {
+        params.delete('after');
+        params.set('page', '1');
+        const index = await apiFetch<{ ids: string[] }>('/users/session-messages?' + params + '&idsOnly=1');
+        if (request !== sessionRequest.current) return;
+        const missing = index.ids.filter(id => !merged.has(id));
+        for (let i = 0; i < missing.length; i += 100) {
+          params.set('ids', missing.slice(i, i + 100).join(','));
+          const batch = await apiFetch<{ messages: ChatMessage[] }>('/users/session-messages?' + params);
+          if (request !== sessionRequest.current) return;
+          for (const row of batch.messages) merged.set(row.id, row);
+        }
+        total = index.ids.length;
+        const valid = new Set(index.ids);
+        for (const id of merged.keys()) if (!valid.has(id)) merged.delete(id);
+      }
+      setSessionMessages(Array.from(merged.values()).sort((a, b) =>
+        a.capturedAt.localeCompare(b.capturedAt) || a.id.localeCompare(b.id)));
+      setSessionMessageTotal(total);
+      if (!refresh) setSessionMessagePage(page);
+      if (refresh) {
+        setOpenSession(current);
+        setSessions(previous => previous.map(item => item === session ? current : item));
+        const added = total - sessionMessageTotal;
+        pushToast(added > 0 ? added + (added === 1 ? ' new message' : ' new messages') : 'Session up to date', 'success');
+        const timeline = timelineRef.current;
+        if (timeline && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 40) {
+          requestAnimationFrame(() => { timeline.scrollTop = timeline.scrollHeight; });
+        }
+      }
     } catch {
-      pushToast('Could not load session messages', 'error');
+      if (request === sessionRequest.current) {
+        pushToast(refresh ? 'Could not refresh this session' : 'Could not load session messages', 'error');
+      }
     } finally {
-      setLoadingSessionMessages(false);
+      if (request === sessionRequest.current) setLoadingSessionMessages(false);
     }
   }
 
@@ -348,20 +487,21 @@ function UsersContent() {
       return;
     }
 
+    closeSession();
+    setView('profile');
     const nextUsers = [...selectedUsers, user];
     setSelectedUsers(nextUsers);
     setUsers([]);
+    setShowResults(false);
     setQ('');
     if (selectedUsers.length === 0) {
       setTimeFilter('all');
       setOrderFilter('24h');
       setStreamFilter('');
-      await loadAuthors(nextUsers, 'all', '', '24h');
-      if (view === 'sessions') await loadSessions(nextUsers[0], 'all', 1, false, '');
+      await loadAuthors(nextUsers, 'all', '', '24h', false);
       return;
     }
-    await loadAuthors(nextUsers);
-    if (view === 'sessions') await loadSessions(nextUsers[0], timeFilter, 1, false);
+    await loadAuthors(nextUsers, timeFilter, streamFilter, orderFilter, false);
   }
 
   async function removeAuthor(authorId: string) {
@@ -376,7 +516,7 @@ function UsersContent() {
     setIntel(null);
     setSessions([]);
     setSessionsTotal(0);
-    setOpenSession(null);
+    closeSession();
     setSessionMessages([]);
     setSessionParticipants([]);
   }
@@ -405,12 +545,19 @@ function UsersContent() {
   }
 
   async function changeView(nextView: ViewMode) {
+    if (view === nextView) return;
+    closeSession();
     setView(nextView);
+    if (nextView === 'messages') await changeOrderFilter(orderFilter);
     if (nextView === 'sessions') await loadSessions(primaryUser, timeFilter, 1, false);
   }
 
   async function openConversationSession(session: ConversationSession) {
     const initialParticipants = selectedUsers.slice(1);
+    setSessionMessages([]);
+    setSessionMessageTotal(0);
+    setRefreshUntil(0);
+    setSessionSuperseded(false);
     setOpenSession(session);
     setSessionParticipants(initialParticipants);
     setSessionUserResults([]);
@@ -422,7 +569,7 @@ function UsersContent() {
     const params = new URLSearchParams({
       streamId: session.streamId,
       from: session.startAt,
-      to: session.endAt
+      to: session.messagesThrough ?? session.endAt
     });
     router.push(`/chat/history?${params.toString()}`);
   }
@@ -489,6 +636,7 @@ function UsersContent() {
           filters: {
             authorIds: selectedUsers.map((user) => user.id),
             timelineAuthorId: primary.id,
+            ...(streamFilter ? { streamId: streamFilter } : {}),
             ...(from ? { from } : {})
           }
         })
@@ -516,7 +664,7 @@ function UsersContent() {
             authorIds: participants.map((user) => user.id),
             streamId: openSession.streamId,
             from: openSession.startAt,
-            to: openSession.endAt
+            to: openSession.messagesThrough ?? openSession.endAt
           }
         })
       });
@@ -528,6 +676,23 @@ function UsersContent() {
     }
   }
 
+  const sessionRefresh = canRefreshSession && (
+      <Button
+        type="button"
+        variant="secondary"
+        className="ml-auto h-8 px-2 text-xs"
+        disabled={loadingSessionMessages}
+        onClick={() => void loadSessionMessages(openSession, sessionParticipants, 1, false, true)}
+      >
+        <RefreshCw size={14} className={loadingSessionMessages ? 'animate-spin' : undefined} />
+        Refresh
+      </Button>
+    );
+
+  const onlyStream = availableStreams.length === 1 ? availableStreams[0] : undefined;
+  const messageStream = streamFilter
+    ? availableStreams.find(stream => stream.streamId === streamFilter)
+    : onlyStream;
   const hasMoreSessions = sessions.length < sessionsTotal;
   const hasMoreSessionMessages = sessionMessages.length < sessionMessageTotal;
   const hasMoreIntelligenceMessages = Boolean(intel && intel.messages.length < messageTotal);
@@ -536,255 +701,146 @@ function UsersContent() {
 
   return (
     <>
-      <PageHeader title="User Intelligence" />
-      <div className="grid items-start gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-        <Panel>
-          <PanelHeader title="Search Users" />
-          <form className="flex gap-2 p-4" onSubmit={search}>
-            <input
-              ref={inputRef}
-              value={q}
-              onChange={(event) => setQ(event.target.value)}
-              placeholder="Name, previous name, channel ID or URL"
-              className="h-10 min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-            />
-            <Button type="submit" className="h-10 w-10 p-0" aria-label="Search" disabled={searching}>
-              <Search size={16} />
-            </Button>
-          </form>
-
-          <div className="border-t border-slate-200 p-4 dark:border-slate-800">
-            <div className="mb-3 flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">Selected users</div>
-                  {selectedUsers.length > 0 ? (
-                    <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-[11px] font-semibold text-blue-600 dark:text-blue-300">
-                      {formatNumber(selectedUsers.length)}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="mt-0.5 text-xs leading-5 text-slate-500">Added users appear only inside primary user active sessions.</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setQ('');
-                  inputRef.current?.focus();
-                }}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-blue-400/25 bg-blue-500/10 px-3 text-xs font-semibold text-blue-600 transition hover:border-blue-400/50 hover:bg-blue-500/20 focus:outline-none focus:ring-2 focus:ring-blue-400 dark:text-blue-300"
-              >
-                <Plus size={14} strokeWidth={2.4} />
-                Add user
+    <div className="intel-page">
+      <PageHeader title="User Intelligence" action={
+        <form onSubmit={search} className="intel-search" onKeyDown={event => {
+          if (event.key === 'Escape') setShowResults(false);
+        }}>
+          <Search size={16} aria-hidden />
+          <input ref={inputRef} type="search" value={q} aria-label="Search users"
+            placeholder="Name, previous name, channel ID or URL"
+            onChange={e => { setQ(e.target.value); setShowResults(false); }} />
+          <button disabled={searching} type="submit">{searching ? 'Searching…' : 'Search'}</button>
+        </form>
+      } />
+      {showResults && (
+        <section className="intel-results" aria-label="Search results">
+          <div className="flex items-center justify-between px-4 py-2 text-xs font-semibold">
+            <span>{users.length ? `Search results · ${users.length}` : 'No matches. Try another name or channel ID.'}</span>
+            <button aria-label="Close results" className="intel-icon" onClick={() => setShowResults(false)}><X size={15} /></button>
+          </div>
+          {users.map(user => {
+            const added = selectedUsers.some(person => person.id === user.id);
+            return (
+              <button key={user.id} className="intel-result" disabled={added} onClick={() => void addAuthor(user)}>
+                <ProfileAvatar user={user} />
+                <span className="min-w-0 flex-1 text-left">
+                  <bdi className="block truncate text-sm font-semibold">{user.displayName}</bdi>
+                  <span className="intel-muted block truncate text-xs">{user.authorChannelId || 'Channel ID unavailable'} · {formatNumber(user._count.messages)} messages</span>
+                </span>
+                {added ? 'Added' : <><Plus size={15} /> Add</>}
               </button>
-            </div>
-
-            {selectedUsers.length > 0 ? (
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
-                <div className="flex flex-wrap gap-2">
-                  {selectedUsers.map((user, index) => (
-                    <span
-                      key={user.id}
-                      className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-sm dark:border-slate-800 dark:bg-slate-900"
-                    >
-                      {user.avatarUrl ? (
-                        <img src={user.avatarUrl} alt="" className="h-5 w-5 rounded-full object-cover" />
-                      ) : (
-                        <span className="h-5 w-5 rounded-full bg-slate-200 dark:bg-slate-800" />
-                      )}
-                      <span className="max-w-[150px] truncate font-medium">{user.displayName}</span>
-                      {index === 0 ? (
-                        <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-600 dark:text-emerald-300">
-                          Primary
-                        </span>
-                      ) : null}
-                      <button
-                        type="button"
-                        onClick={() => removeAuthor(user.id)}
-                        className="rounded-full p-0.5 text-slate-500 transition hover:bg-red-500/10 hover:text-red-600"
-                        aria-label={`Remove ${user.displayName}`}
-                      >
-                        <X size={13} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-                <div className="mt-3 flex justify-end">
-                  <button type="button" className="text-xs font-semibold text-slate-500 transition hover:text-red-500" onClick={clearAuthors}>
-                    Clear all
-                  </button>
-                </div>
+            );
+          })}
+        </section>
+      )}
+      {!primaryUser ? (
+        <section className="intel-empty">
+          <span className="intel-mark"><UserRoundSearch size={28} /></span>
+          <h2>{loadingIntel ? 'Opening profile…' : 'Find a chat participant'}</h2>
+          {!loadingIntel && <>
+            <p>Search saved messages by participant name or channel ID to see a profile, message history and conversation sessions.</p>
+            <button onClick={() => inputRef.current?.focus()}><Search size={15} /> Search users</button>
+          </>}
+        </section>
+      ) : (
+        <>
+          <section className="intel-profile" aria-label="Participant profile" aria-busy={loadingIntel}>
+            <div className="intel-identity">
+              <div className="min-w-0 flex-1">
+                {selectedUsers.map((user, index) => {
+                  const author = intel?.authors.find(a => a.id === user.id) ?? user;
+                  return (
+                    <div className="intel-person" key={author.id}>
+                      <ProfileAvatar user={author} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="min-w-0 break-words text-lg font-semibold tracking-tight"><bdi>{author.displayName}</bdi></h2>
+                          {index === 0 && selectedUsers.length > 1 && <span className="intel-primary">Primary</span>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                          {author.authorChannelId ? (
+                            <a className="intel-link" href={'https://www.youtube.com/channel/' + encodeURIComponent(author.authorChannelId)} target="_blank" rel="noreferrer" title="Open YouTube channel">
+                              <span className="break-all font-mono">{author.authorChannelId}</span><ExternalLink size={12} />
+                            </a>
+                          ) : <span className="intel-muted">Channel ID unavailable</span>}
+                        </div>
+                        {!!author.aliases?.length && (
+                          <details className="intel-aliases">
+                            <summary>Username history · {author.aliases.length}</summary>
+                            <div className="intel-muted py-1">Across all saved messages</div>
+                            {author.aliases.map(alias => (
+                              <div key={alias.name} className="flex flex-wrap items-center gap-x-3 py-1">
+                                <bdi className="font-semibold">{alias.name}</bdi>
+                                <span>{formatNumber(alias.count)} messages</span>
+                                <span className="intel-muted">{formatDate(alias.first)} – {formatDate(alias.last)}</span>
+                              </div>
+                            ))}
+                          </details>
+                        )}
+                      </div>
+                      <button className="intel-icon" title="Remove user" aria-label={'Remove ' + user.displayName} onClick={() => void removeAuthor(user.id)}><X size={15} /></button>
+                    </div>
+                  );
+                })}
+                {selectedUsers.length > 1 && <p className="intel-muted mt-2 text-xs">Other participants appear only during the primary user’s sessions.</p>}
               </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/50 px-3 py-4 dark:border-slate-700 dark:bg-slate-950/40">
-                <div className="text-sm font-medium text-slate-700 dark:text-slate-200">No users selected</div>
-                <div className="mt-1 text-xs leading-5 text-slate-500">Search above, then add one or more chat users to build a combined timeline.</div>
-              </div>
-            )}
-          </div>
-
-          <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {users.map((user) => (
-              <div
-                key={user.id}
-                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-950"
-              >
-                {user.avatarUrl ? (
-                  <img src={user.avatarUrl} alt="" className="h-9 w-9 rounded-full" />
-                ) : (
-                  <span className="h-9 w-9 rounded-full bg-slate-200 dark:bg-slate-800" />
-                )}
-                <button type="button" onClick={() => addAuthor(user)} className="min-w-0 flex-1 text-left">
-                  <span className="block truncate text-sm font-medium">{user.displayName}</span>
-                  <span className="block truncate font-mono text-xs text-slate-500">{user.authorChannelId ?? 'Unresolved'}</span>
-                  <span className="block text-xs text-slate-500">{formatNumber(user._count.messages)} messages</span>
+              <div className="intel-actions">
+                {selectedUsers.length > 1 && <button onClick={() => void clearAuthors()}>Clear all</button>}
+                <button onClick={() => { setQ(''); setShowResults(false); inputRef.current?.focus(); }}><Plus size={15} /> Add user</button>
+                <button disabled={!intel || loadingIntel || exportingUsers} onClick={() => void exportUser()}>
+                  <Download size={15} /> {exportingUsers ? 'Queuing…' : 'Export PDF'}
                 </button>
-                <Button
-                  type="button"
-                  variant={selectedUsers.some((selectedUser) => selectedUser.id === user.id) ? 'secondary' : 'primary'}
-                  disabled={selectedUsers.some((selectedUser) => selectedUser.id === user.id)}
-                  onClick={() => addAuthor(user)}
-                >
-                  <Plus size={14} />
-                  {selectedUsers.some((selectedUser) => selectedUser.id === user.id) ? 'Added' : 'Add'}
-                </Button>
-              </div>
-            ))}
-          </div>
-        </Panel>
-
-        <div className="space-y-4 xl:contents">
-          <Panel>
-            <PanelHeader
-              title={selectedUsers.length > 1 ? 'Combined Profile' : 'Profile'}
-              action={
-                <Button
-                  variant="secondary"
-                  onClick={() => void exportUser()}
-                  disabled={!intel || selectedUsers.length === 0 || exportingUsers}
-                >
-                  <Download size={15} />
-                  {exportingUsers ? 'Queuing' : 'Export PDF'}
-                </Button>
-              }
-            />
-            <div className="border-b border-slate-200 p-4 dark:border-slate-800">
-              {intel?.authors.map(author => (
-                <div key={author.id} className="mb-3 border-b border-slate-200 pb-3 text-sm dark:border-slate-800">
-                  <span className="mr-2 font-medium">{author.displayName}</span>
-                  {author.authorChannelId ? (
-                    <a className="break-all font-mono text-xs text-blue-600 hover:underline dark:text-blue-300" href={'https://www.youtube.com/channel/' + author.authorChannelId} target="_blank" rel="noreferrer">{author.authorChannelId}</a>
-                  ) : <span className="text-xs text-slate-500">Channel ID unresolved</span>}
-                  {!!author.aliases?.length && <details className="mt-1 text-xs">
-                    <summary className="cursor-pointer text-slate-500 dark:text-slate-400">Username history · {author.aliases.length} observed across all saved messages</summary>
-                    {author.aliases.map(alias => <div key={alias.name} className="mt-2 flex flex-wrap gap-x-3">
-                      <span>{alias.name}</span><span>{formatNumber(alias.count)} messages</span>
-                      <span>{formatDate(alias.first)} – {formatDate(alias.last)}</span>
-                    </div>)}
-                  </details>}
-                </div>
-              ))}
-              <div className="mb-2 text-xs font-semibold uppercase text-slate-500">Message time range</div>
-              <div className="flex flex-wrap gap-2">
-                {TIME_FILTERS.map((option) => (
-                  <Button
-                    key={option.value}
-                    type="button"
-                    variant={timeFilter === option.value ? 'primary' : 'secondary'}
-                    className="h-8 px-2 text-xs"
-                    onClick={() => changeTimeFilter(option.value)}
-                    disabled={loadingIntel && timeFilter === option.value}
-                  >
-                    {option.label}
-                  </Button>
-                ))}
-              </div>
-              <div className="mt-4">
-                <div className="mb-2 text-xs font-semibold uppercase text-slate-500">
-                  Message order window · newest block first
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {TIME_FILTERS.map((option) => (
-                    <Button
-                      key={`order-${option.value}`}
-                      type="button"
-                      variant={orderFilter === option.value ? 'primary' : 'secondary'}
-                      className="h-8 px-2 text-xs"
-                      onClick={() => void changeOrderFilter(option.value)}
-                      disabled={loadingIntelligenceMessages && orderFilter === option.value}
-                    >
-                      {option.label}
-                    </Button>
-                  ))}
-                </div>
-                <div className="mt-2 max-w-2xl text-xs text-slate-500">
-                  Groups messages from the Message time range into consecutive windows. Newest window comes first; messages inside each window run oldest to newest.
-                </div>
-              </div>
-              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
-                <label htmlFor="intelligence-stream-filter" className="text-xs font-semibold uppercase text-slate-500">
-                  Stream
-                </label>
-                <select
-                  id="intelligence-stream-filter"
-                  value={streamFilter}
-                  onChange={(event) => void changeStreamFilter(event.target.value)}
-                  disabled={availableStreams.length === 0 || loadingIntel}
-                  className="h-9 min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="">All streams</option>
-                  {availableStreams.map((stream) => (
-                    <option key={stream.streamId} value={stream.streamId}>
-                      {stream.title || stream.videoId} · {formatNumber(stream._count.streamId)} messages
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  variant={view === 'messages' ? 'primary' : 'secondary'}
-                  onClick={() => changeView('messages')}
-                >
-                  Messages
-                </Button>
-                <Button
-                  type="button"
-                  variant={view === 'sessions' ? 'primary' : 'secondary'}
-                  onClick={() => changeView('sessions')}
-                  disabled={!primaryUser}
-                >
-                  Conversation Sessions
-                </Button>
               </div>
             </div>
             {intel ? (
-              <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-800 dark:border-slate-800 md:grid-cols-4 md:divide-y-0">
-                <ProfileStat label="Total messages" value={formatNumber(intel.totalMessages)} />
-                <ProfileStat label="First seen" value={formatProfileDateTime(intel.firstSeen)} title={intel.firstSeen ? formatDate(intel.firstSeen) : undefined} />
-                <ProfileStat label="Last seen" value={formatProfileDateTime(intel.lastSeen)} title={intel.lastSeen ? formatDate(intel.lastSeen) : undefined} />
-                <ProfileStat label="Streams" value={formatNumber(intel.streams.length)} />
+              <div className="intel-stats">
+                <ProfileStat icon={MessagesSquare} label="Total messages" value={formatNumber(intel.totalMessages)} />
+                <ProfileStat icon={Radio} label="Streams" value={formatNumber(intel.streams.length)} />
+                <ProfileStat icon={CalendarDays} label="First seen" value={formatProfileDateTime(intel.firstSeen)} title={intel.firstSeen ? formatDate(intel.firstSeen) : undefined} />
+                <ProfileStat icon={Clock3} label="Last seen" value={formatProfileDateTime(intel.lastSeen)} title={intel.lastSeen ? formatDate(intel.lastSeen) : undefined} />
               </div>
-            ) : loadingIntel ? (
-              <div className="p-4 text-sm text-slate-500">Loading selected users...</div>
-            ) : (
-              <div className="p-4 text-sm text-slate-500">No users selected</div>
-            )}
-          </Panel>
-
+            ) : <div role="status" className="intel-muted px-5 py-3 text-sm">{loadingIntel ? 'Loading activity…' : 'Activity unavailable'}</div>}
+          </section>
+          <div className="intel-tools">
+            {view === 'messages' && <span ref={setFocusHost} />}
+            <div className="intel-switch" role="group" aria-label="Profile view">
+              <button aria-pressed={view === 'profile'} onClick={() => void changeView('profile')}><UserRoundSearch size={15} /> Profile</button>
+              <button disabled={loadingIntel} aria-pressed={view === 'messages'} onClick={() => void changeView('messages')}><MessagesSquare size={15} /> Messages</button>
+              <button aria-pressed={view === 'sessions'} onClick={() => void changeView('sessions')}><History size={15} /> Conversation Sessions</button>
+            </div>
+            <div className="intel-filters">
+              <label>Time range
+                <select value={timeFilter} disabled={loadingIntel} onChange={e => void changeTimeFilter(e.target.value as TimeFilterValue)}>
+                  {TIME_FILTERS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+              {view === 'messages' && <label title="Newest group first, oldest message first within each group">Group by
+                <select value={orderFilter} disabled={loadingIntelligenceMessages} onChange={e => void changeOrderFilter(e.target.value as TimeFilterValue)}>
+                  {TIME_FILTERS.map(option => <option key={option.value} value={option.value}>{option.value === 'all' ? 'Calendar date' : option.label.replace('Past ', '')}</option>)}
+                </select>
+              </label>}
+              <label>Stream
+                <select id="intelligence-stream-filter" value={streamFilter} disabled={!availableStreams.length || loadingIntel} onChange={e => void changeStreamFilter(e.target.value)}>
+                  <option value="">{onlyStream ? onlyStream.title || onlyStream.videoId : 'All streams'}</option>
+                  {(!onlyStream || streamFilter) && availableStreams.map(stream => <option key={stream.streamId} value={stream.streamId}>{stream.title || stream.videoId} · {formatNumber(stream._count.streamId)} messages</option>)}
+                </select>
+              </label>
+            </div>
+          </div>
+          {view === 'profile' && primaryUser && !loadingIntel && (
+            <Activity key={[primaryUser.id, timeFilter, streamFilter].join('/')} user={primaryUser}
+              time={timeFilter} streamId={streamFilter} />
+          )}
+          {view !== 'profile' && <div className="intel-content space-y-4">
           {view === 'messages' ? (
             <>
               <div className="space-y-4 xl:col-span-2">
-              <ChatFeed
-                title={selectedUsers.length > 1 ? 'Combined Messages' : 'Messages'}
-                messages={intel?.messages ?? []}
-                className="min-h-[520px]"
-                bodyClassName="max-h-[680px]"
-                rightLabel={intel ? `${formatNumber(intel.messages.length)} of ${formatNumber(messageTotal)} · ${getTimeFilterLabel(orderFilter)} · oldest to newest` : undefined}
-                emptyText="No messages found for the selected users and time range"
-                groupByDate={orderWindowHours === 0}
-                groupByOrderWindow={orderWindowHours > 0 ? { hours: orderWindowHours, anchor: displayOrderAnchor } : undefined}
-              />
+              <div className="space-y-1 text-xs intel-muted">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{selectedUsers.length > 1 ? 'Combined Messages' : 'Messages'}</h2>
+                <p>{intel ? `${formatNumber(intel.messages.length)} of ${formatNumber(messageTotal)} · ${orderFilter === 'all' ? 'Calendar date' : getTimeFilterLabel(orderFilter).replace('Past ', '') + ' groups'} · newest group first` : undefined}</p>
+                <div ref={setGroupSummary} />
+              </div>
               {hasMoreIntelligenceMessages ? (
                 <div className="flex justify-center">
                   <Button
@@ -816,15 +872,29 @@ function UsersContent() {
                         <Download size={15} />
                         {exportingSession ? 'Queuing' : 'Export PDF'}
                       </Button>
-                      <Button type="button" variant="secondary" onClick={() => setOpenSession(null)}>
+                      <Button type="button" variant="secondary" onClick={() => {
+                        closeSession();
+                        if (sessionSuperseded) void loadSessions();
+                      }}>
                         Back to sessions
                       </Button>
                     </div>
                   }
                 />
-                <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800 md:grid-cols-4 md:divide-y-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+                  <span ref={setFocusHost} />
+                  <span className="feed-stream-name min-w-0 truncate intel-muted">Stream <bdi className="font-semibold text-slate-900 dark:text-slate-100">{openSession.streamTitle?.trim() || openSession.videoId}</bdi></span>
+                  {sessionRefresh}
+                  {sessionSuperseded && (
+                    <span className="intel-muted" role="status">Return to sessions to open the latest conversation.</span>
+                  )}
+                  <span className="intel-muted" role="status">
+                    {loadingSessionMessages ? 'Loading messages…' : formatNumber(sessionMessages.length) + ' of ' + formatNumber(sessionMessageTotal) + ' messages'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 divide-y divide-slate-200 border-b border-slate-200 text-sm dark:divide-slate-800 dark:border-slate-800">
                   <Metric label="Start" value={formatProfileDateTime(openSession.startAt)} title={formatDate(openSession.startAt)} />
-                  <Metric label="End" value={formatProfileDateTime(openSession.endAt)} title={formatDate(openSession.endAt)} />
+                  <Metric label="Primary last seen" value={formatProfileDateTime(openSession.endAt)} title={formatDate(openSession.endAt)} />
                   <Metric label="Duration" value={formatSessionDuration(openSession.durationSeconds)} />
                   <Metric label="Primary messages" value={formatNumber(openSession.totalMessages)} />
                 </div>
@@ -872,14 +942,6 @@ function UsersContent() {
               </Panel>
               </div>
               <div className="space-y-4 xl:col-span-2">
-              <ChatFeed
-                title="Session Timeline"
-                messages={sessionMessages}
-                className="min-h-[520px]"
-                bodyClassName="max-h-[680px]"
-                rightLabel={`${formatNumber(sessionMessages.length)} of ${formatNumber(sessionMessageTotal)} messages`}
-                emptyText="No messages found inside this session window"
-              />
               {hasMoreSessionMessages ? (
                 <div className="flex justify-center">
                   <Button type="button" variant="secondary" onClick={loadMoreSessionMessages} disabled={loadingSessionMessages}>
@@ -920,19 +982,19 @@ function UsersContent() {
                   </div>
 
                   <div className="w-full min-w-0 overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
-                    <div className="hidden min-w-0 grid-cols-[minmax(180px,1.4fr)_minmax(175px,1.15fr)_minmax(175px,1.15fr)_minmax(110px,.8fr)_minmax(72px,.55fr)_minmax(120px,.75fr)] gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 lg:grid">
+                    <div className="hidden min-w-0 session-columns gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 lg:grid">
                       <div className="truncate">Session</div>
                       <div className="truncate">Start</div>
                       <div className="truncate">End</div>
                       <div className="truncate">Duration</div>
                       <div className="truncate">Messages</div>
-                      <div className="truncate text-right">Action</div>
+                      <div className="truncate text-center">Action</div>
                     </div>
                     <div className="divide-y divide-slate-200 dark:divide-slate-800">
                       {sessions.map((session) => (
                         <div
                           key={session.sessionNumber}
-                          className="grid min-w-0 gap-2 bg-white px-3 py-3 transition hover:bg-slate-50 dark:bg-slate-950/20 dark:hover:bg-slate-900/40 lg:grid-cols-[minmax(180px,1.4fr)_minmax(175px,1.15fr)_minmax(175px,1.15fr)_minmax(110px,.8fr)_minmax(72px,.55fr)_minmax(120px,.75fr)] lg:items-center"
+                          className="grid min-w-0 gap-2 bg-white px-3 py-3 transition hover:bg-slate-50 dark:bg-slate-950/20 dark:hover:bg-slate-900/40 session-columns lg:items-center"
                         >
                           <div className="min-w-0">
                             <div className="text-xs font-medium uppercase tracking-wide text-slate-500 lg:hidden">Session</div>
@@ -950,8 +1012,8 @@ function UsersContent() {
                           <CompactSessionField label="End" value={formatDate(session.endAt)} />
                           <CompactSessionField label="Duration" value={formatSessionDuration(session.durationSeconds)} />
                           <CompactSessionField label="Messages" value={formatNumber(session.totalMessages)} />
-                          <div className="flex flex-wrap justify-start gap-2 lg:justify-end">
-                            <Button type="button" variant="secondary" className="h-8 px-3 text-xs" onClick={() => openFullChat(session)}>
+                          <div className="flex justify-start lg:justify-center">
+                            <Button type="button" variant="secondary" className="h-8 whitespace-nowrap px-3 text-xs" onClick={() => openFullChat(session)}>
                               Full Chat
                             </Button>
                           </div>
@@ -971,8 +1033,41 @@ function UsersContent() {
             </Panel>
             </div>
           )}
-        </div>
-      </div>
+          </div>}
+        </>
+      )}
+    </div>
+    {view === 'messages' && primaryUser && (
+        <ChatFeed
+          title={selectedUsers.length > 1 ? 'Combined Messages' : 'Messages'}
+          messages={intel?.messages ?? []}
+          streamName={messageStream?.title || messageStream?.videoId || ''}
+          focusHost={focusHost}
+          className="docked-timeline profile-timeline"
+          showHeader={false}
+          groupSummary={groupSummary}
+          bodyClassName="max-h-[680px]"
+          emptyText={loadingIntelligenceMessages ? 'Loading messages…' : 'No messages found for the selected users and time range'}
+          groupByDate={orderWindowHours === 0}
+          groupByOrderWindow={orderWindowHours > 0 ? { hours: orderWindowHours, anchor: displayOrderAnchor } : undefined}
+        />
+    )}
+    {view === 'sessions' && openSession && primaryUser && (
+        <ChatFeed
+          title="Session Timeline"
+          streamName={openSession.streamTitle?.trim() || openSession.videoId}
+          messages={sessionMessages}
+          focusHost={focusHost}
+          focusWidget={sessionRefresh}
+          className="docked-timeline session-timeline"
+          participantColors={new Map([primaryUser, ...sessionParticipants].map((u, i) =>
+            [u.id, ['#a9d4ff','#a8e4cc','#d4bdff','#f2baca','#9adbe3','#edbda7','#bddeac','#c4cafa','#e1b8df','#bde3f4'][i % 10]!]))}
+          bodyRef={timelineRef}
+          showHeader={false}
+          bodyClassName="max-h-[680px]"
+          emptyText="No messages found inside this session window"
+        />
+    )}
     </>
   );
 }
@@ -986,13 +1081,72 @@ function Metric({ label, value, title }: { label: string; value: string; title?:
   );
 }
 
-function ProfileStat({ label, value, title }: { label: string; value: string; title?: string | undefined }) {
+interface ActivityData {
+  sessions: number; average: number; days: number; hours: number[]; peak: number; stream: string; last: string;
+}
+
+function Activity({ user, time, streamId }: { user: ChatAuthor; time: TimeFilterValue; streamId: string }) {
+  const [data, setData] = useState<ActivityData | null>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(value => value + 1), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const [hover, setHover] = useState<number | null>(null);
+  useEffect(() => {
+    const params = new URLSearchParams();
+    const from = getTimeFilterStart(time);
+    if (from) params.set('from', from);
+    if (streamId) params.set('streamId', streamId);
+    let active = true;
+    setFailed(false);
+    void apiFetch<ActivityData | null>('/users/' + user.id + '/activity?' + params)
+      .then(result => { if (active) setData(result); })
+      .catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [user.id, streamId, time, attempt]);
+  if (failed) return <button onClick={() => retry(n => n + 1)}>Activity unavailable · Retry</button>;
+  if (!data) return <p className="intel-muted text-sm">{data === null ? 'No activity in this range' : 'Loading activity…'}</p>;
+  const hour = (n: number) => (n % 12 || 12) + (n < 12 ? ' AM' : ' PM');
+  const current = hover ?? data.peak;
+  const max = Math.max(...data.hours, 1);
+  return <section className="activity-panel" aria-label="Profile activity">
+    <header><h2>Activity</h2><bdi>{user.displayName}</bdi>
+      <time title={formatDate(data.last)}>Last active {formatTimeAgo(data.last)}</time>
+    </header>
+    <dl>{[
+      ['Sessions', formatNumber(data.sessions)],
+      ['Average duration', data.average ? formatSessionDuration(data.average) : '0 min'],
+      ['Active days', formatNumber(data.days)],
+      ['Most active hour', hour(data.peak) + ' PKT'],
+      ['Most active stream', data.stream]
+    ].map(([label,value]) => <div key={label}><dt>{label}</dt><dd title={value}>{value}</dd></div>)}</dl>
+    <div className="hour-caption">Messages by hour · PKT <span>{hour(current)} · {formatNumber(data.hours[current]!)}</span></div>
+    <div className="hour-chart" onMouseLeave={() => setHover(null)}>
+      {data.hours.map((n,i) => <button key={i} type="button" aria-label={hour(i) + ', ' + n + ' messages'}
+        data-peak={i === current} onFocus={() => setHover(i)} onBlur={() => setHover(null)}
+        onMouseEnter={() => setHover(i)} onClick={() => setHover(i)}>
+        <i style={{ height: Math.max(n ? 4 : 1, 68 * n / max) }} />
+        <span>{i % 3 === 0 ? hour(i) : ''}</span>
+      </button>)}
+    </div>
+  </section>;
+}
+
+function ProfileAvatar({ user }: { user: ChatAuthor }) {
+  const [failed, setFailed] = useState(false);
+  return user.avatarUrl && !failed
+    ? <img className="intel-avatar" src={user.avatarUrl} alt="" onError={() => setFailed(true)} />
+    : <span className="intel-avatar" aria-hidden>{Array.from(user.displayName.replace(/^@/, ''))[0]?.toUpperCase() || '?'}</span>;
+}
+
+function ProfileStat({ icon: Icon, label, value, title }: { icon: LucideIcon; label: string; value: string; title?: string | undefined }) {
   return (
-    <div className="min-w-0 px-4 py-2.5">
-      <div className="text-[11px] font-medium uppercase tracking-wide text-slate-500">{label}</div>
-      <div className="mt-1 truncate whitespace-nowrap text-sm font-semibold text-slate-900 dark:text-slate-100" title={title ?? value}>
-        {value}
-      </div>
+    <div className="min-w-0">
+      <div className="intel-muted flex items-center gap-1.5 text-xs"><Icon size={14} />{label}</div>
+      <div className="mt-1 truncate font-semibold tabular-nums" title={title ?? value}>{value}</div>
     </div>
   );
 }
@@ -1037,7 +1191,7 @@ function ParticipantChip({ user, label, onRemove }: { user: ChatAuthor; label?: 
 function getTimeFilterStart(value: TimeFilterValue) {
   const option = TIME_FILTERS.find((filter) => filter.value === value);
   if (!option || !('hours' in option)) return undefined;
-  return new Date(Date.now() - option.hours * 60 * 60 * 1000).toISOString();
+  return new Date(Math.floor(Date.now() / 1000) * 1000 - option.hours * 60 * 60 * 1000).toISOString();
 }
 
 function getNextOrderWindowAnchor(value: TimeFilterValue) {

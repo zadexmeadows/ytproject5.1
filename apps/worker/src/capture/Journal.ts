@@ -1,3 +1,4 @@
+import { v7 as uuidv7 } from 'uuid';
 import { Queue, Worker } from 'bullmq';
 import { prisma, Prisma } from '@ytbot/db';
 import { env } from '../lib/env';
@@ -68,6 +69,8 @@ export const writer = new Worker<Batch>(
           }
           records.push({
             ...m,
+            // Monotonic UUIDs preserve capture sequence in the (capturedAt, id) sort.
+            id: uuidv7(),
             streamId,
             authorId,
             capturedAt: at,
@@ -101,7 +104,7 @@ export const writer = new Worker<Batch>(
             where: { id: streamId, OR: [{ lastMessageAt: null }, { lastMessageAt: { lt: at } }] },
             data: { lastMessageAt: at },
           });
-        return added;
+        return added.sort((a, b) => a.id.localeCompare(b.id));
       },
       { timeout: 30000 },
     );

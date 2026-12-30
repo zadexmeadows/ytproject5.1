@@ -101,7 +101,7 @@ interface PdfDateGroup {
   rows: MessageRow[];
 }
 
-export async function processExportJob(exportJobId: string) {
+export async function processExportJob(exportJobId: string, finalAttempt = true) {
   const job = await prisma.exportJob.findUnique({
     where: { id: exportJobId }
   });
@@ -111,9 +111,9 @@ export async function processExportJob(exportJobId: string) {
     return;
   }
 
-  await setExportStatus(exportJobId, 'PROCESSING');
-
+  if (job.status === 'COMPLETED') return;
   try {
+    await setExportStatus(exportJobId, 'PROCESSING');
     await fs.mkdir(env.EXPORT_DIR, { recursive: true });
     const filters = job.filters as Record<string, unknown>;
     const rows = await findMessagesForExport(prisma, filters, EXPORT_LIMIT);
@@ -156,11 +156,12 @@ export async function processExportJob(exportJobId: string) {
         status: 'COMPLETED',
         fileName
       }
-    });
+    }).catch(err => logger.warn({ err, exportJobId }, "Export notification failed"));
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Export generation failed';
     logger.error({ err: error, exportJobId }, 'Export job failed');
-    await setExportStatus(exportJobId, 'FAILED', errorMessage);
+    await setExportStatus(exportJobId, finalAttempt ? 'FAILED' : 'PENDING', errorMessage);
+    throw error;
   }
 }
 
@@ -169,7 +170,7 @@ async function setExportStatus(
   status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED',
   errorMessage?: string,
 ) {
-  const data = errorMessage !== undefined ? { status, errorMessage } : { status };
+  const data = { status, errorMessage: errorMessage ?? null };
   await prisma.exportJob.update({
     where: { id: exportJobId },
     data
@@ -189,7 +190,7 @@ async function setExportStatus(
     type: 'export.status',
     at: nowEventTime(),
     payload
-  });
+  }).catch(err => logger.warn({ err, exportJobId }, "Export notification failed"));
 }
 
 function extensionFor(format: string) {

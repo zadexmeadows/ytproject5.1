@@ -79,17 +79,16 @@ function ShellContent({
   const { pushToast } = useToast();
   const [open, setOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [theme, setTheme] = useState<'light' | 'dark'>('dark');
   const [me, setMe] = useState<MeResponse['user'] | null>(null);
   const [workerOnline, setWorkerOnline] = useState(false);
   const [streamAlertCount, setStreamAlertCount] = useState(0);
 
   useEffect(() => {
-    const saved = (localStorage.getItem('theme') as 'light' | 'dark' | null) ?? 'light';
+    const saved = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
     const savedCollapsed = localStorage.getItem('sidebarCollapsed') === 'true';
     setTheme(saved);
     setCollapsed(savedCollapsed);
-    document.documentElement.classList.toggle('dark', saved === 'dark');
   }, []);
 
   useEffect(() => {

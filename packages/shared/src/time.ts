@@ -1,3 +1,4 @@
+export const SESSION_GAP_MINUTES = 30;
 export const PAKISTAN_TIME_ZONE = 'Asia/Karachi';
 export const PAKISTAN_UTC_OFFSET = '+05:00';
 

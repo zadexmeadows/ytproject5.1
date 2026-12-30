@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { SESSION_GAP_MINUTES } from '@ytbot/shared';
 import { Plus, RefreshCw, Search, Trash } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { DashboardShell } from '@/components/DashboardShell';
@@ -20,6 +21,7 @@ interface ChatAuthor {
 }
 
 interface LatestSession {
+  stream: string;
   startAt: string;
   endAt: string;
   durationSeconds: number;
@@ -44,6 +46,15 @@ export default function UsersUpdatePage() {
 function UsersUpdateContent() {
   const router = useRouter();
   const { pushToast } = useToast();
+  const [frequency, setFrequency] = useState(30);
+  const [order, setOrder] = useState('latest');
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const saved = localStorage.getItem('updates.frequency');
+    if (saved && ['0','15','30','60','300'].includes(saved)) setFrequency(Number(saved));
+    const clock = window.setInterval(() => setNow(Date.now()), 15000);
+    return () => window.clearInterval(clock);
+  }, []);
   const [rows, setRows] = useState<UserUpdateRow[]>([]);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ChatAuthor[]>([]);
@@ -75,11 +86,14 @@ function UsersUpdateContent() {
 
   useEffect(() => {
     void loadRows();
+  }, [loadRows]);
+  useEffect(() => {
+    if (!frequency) return;
     const interval = window.setInterval(() => {
       void loadRows(true);
-    }, 30_000);
+    }, frequency * 1000);
     return () => window.clearInterval(interval);
-  }, [loadRows]);
+  }, [frequency, loadRows]);
 
   async function search(event: FormEvent) {
     event.preventDefault();
@@ -212,9 +226,20 @@ function UsersUpdateContent() {
           <PanelHeader
             title="Tracked Users"
             action={
+              <div className="update-tools">
+                <label>Sort <select value={order} onChange={e => setOrder(e.target.value)}>
+                  <option value="latest">Latest activity</option><option value="oldest">Oldest activity</option>
+                  <option value="name">Username</option>
+                </select></label>
+                <label>Auto-refresh <select value={frequency} onChange={e => {
+                  setFrequency(Number(e.target.value)); localStorage.setItem('updates.frequency', e.target.value);
+                }}>
+                  <option value="0">Off</option><option value="15">15 sec</option><option value="30">30 sec</option>
+                  <option value="60">1 min</option><option value="300">5 min</option>
+                </select></label>
               <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-900 dark:text-slate-300">
                 {formatNumber(rows.length)}
-              </span>
+              </span></div>
             }
           />
 
@@ -227,15 +252,15 @@ function UsersUpdateContent() {
           ) : (
             <div className="p-4">
               <div className="mb-3 flex items-center justify-between gap-3 text-xs text-slate-500">
-                <span>Users remain in this list until you remove them.</span>
-                <span className="shrink-0">Auto-refresh: 30 seconds</span>
+                <span>Latest session · Active means a message in the last {SESSION_GAP_MINUTES} minutes.</span>
+
               </div>
 
               <div className="app-users-table-scroll overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
                 <div className="app-users-table w-full min-w-[880px]">
-                  <div className="app-users-table-header grid grid-cols-[minmax(200px,1.5fr)_minmax(150px,1.1fr)_minmax(150px,1.1fr)_minmax(120px,.85fr)_minmax(76px,.55fr)_72px] gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/70">
+                  <div className="app-users-table-header grid grid-cols-[minmax(200px,1.5fr)_minmax(150px,1.1fr)_minmax(150px,1.1fr)_minmax(120px,.85fr)_minmax(76px,.55fr)_106px] gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/70">
                     <div>Username</div>
-                    <div>Start</div>
+                    <div>Stream / Start</div>
                     <div>End</div>
                     <div>Duration</div>
                     <div>Messages</div>
@@ -243,10 +268,12 @@ function UsersUpdateContent() {
                   </div>
 
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {rows.map((row) => (
+                    {[...rows].sort((a,b) => order === 'name' ? a.author.displayName.localeCompare(b.author.displayName)
+                      : (order === 'latest' ? 1 : -1) * (Date.parse(b.latestSession?.endAt ?? '') || 0) -
+                        (order === 'latest' ? 1 : -1) * (Date.parse(a.latestSession?.endAt ?? '') || 0)).map((row) => (
                       <div
                         key={row.id}
-                        className="app-users-table-row grid grid-cols-[minmax(200px,1.5fr)_minmax(150px,1.1fr)_minmax(150px,1.1fr)_minmax(120px,.85fr)_minmax(76px,.55fr)_72px] items-center gap-3 bg-white px-4 py-4 transition hover:bg-slate-50 dark:bg-slate-950/20 dark:hover:bg-slate-900/40"
+                        className="app-users-table-row grid grid-cols-[minmax(200px,1.5fr)_minmax(150px,1.1fr)_minmax(150px,1.1fr)_minmax(120px,.85fr)_minmax(76px,.55fr)_106px] items-center gap-3 bg-white px-4 py-4 transition hover:bg-slate-50 dark:bg-slate-950/20 dark:hover:bg-slate-900/40"
                       >
                         <div className="flex min-w-0 items-center gap-3">
                           <UserAvatar author={row.author} />
@@ -260,15 +287,17 @@ function UsersUpdateContent() {
                               {row.author.displayName}
                             </button>
                             <div className="truncate text-xs text-slate-500" title={`Last seen ${formatTimeAgo(row.latestSession?.endAt)}`}>
-                              Last seen {formatTimeAgo(row.latestSession?.endAt)}
+                              {row.latestSession && now - Date.parse(row.latestSession.endAt) < SESSION_GAP_MINUTES * 60000
+                                ? <span className="active-label">Active</span> : 'Inactive'} · {formatTimeAgo(row.latestSession?.endAt)}
                             </div>
                           </div>
                         </div>
 
+                        <div className="min-w-0"><div className="truncate text-xs text-slate-400" title={row.latestSession?.stream}>{row.latestSession?.stream}</div>
                         <SessionField
                           label="Start"
                           value={formatDate(row.latestSession?.startAt)}
-                        />
+                        /></div>
                         <SessionField label="End" value={formatDate(row.latestSession?.endAt)} />
                         <SessionField
                           label="Duration"
@@ -286,6 +315,7 @@ function UsersUpdateContent() {
                         />
 
                         <div className="app-users-table-actions flex justify-end gap-2">
+                          <button className="text-xs hover:underline" onClick={() => router.push('/users?authorId=' + row.author.id)}>Profile</button>
                           <Button
                             type="button"
                             variant="ghost"

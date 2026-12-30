@@ -3,18 +3,17 @@
 import { FormEvent, UIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Radio,
+  UsersRound,
   ArrowDown,
-  Copy,
-  Clock3,
   ExternalLink,
-  Link2Off,
-  MessageCircle,
+  Maximize,
+  Minimize,
   Pause,
   Play,
   Search,
   SlidersHorizontal,
   ChevronDown,
-  UserRound,
   X,
 } from 'lucide-react';
 import { clsx } from 'clsx';
@@ -23,8 +22,8 @@ import { DashboardShell } from '@/components/DashboardShell';
 import { Button } from '@/components/Button';
 import { apiFetch } from '@/lib/api';
 import { useRealtime } from '@/components/RealtimeProvider';
-import { ChatFeed, streamColor } from '@/components/ChatFeed';
-import { formatDate, formatTime, parsePakistanDateTimeInput } from '@/lib/format';
+import { ChatFeed, MessageInspector, streamColor, type ChatFeedMessage } from '@/components/ChatFeed';
+import { parsePakistanDateTimeInput } from '@/lib/format';
 
 interface MessageRow {
   id: string;
@@ -57,11 +56,11 @@ interface ChatAuthor {
   avatarUrl: string | null;
 }
 
-interface MessagePart {
-  type: 'text' | 'emoji';
-  text: string;
-  alt?: string | null;
-  src?: string | null;
+function mergeFeed(current: MessageRow[], incoming: MessageRow[]) {
+  const rows = new Map(current.map(row => [row.id, row]));
+  for (const row of incoming) rows.set(row.id, row);
+  return Array.from(rows.values()).sort((a, b) =>
+    a.capturedAt.localeCompare(b.capturedAt) || a.id.localeCompare(b.id)).slice(-250);
 }
 
 function atFeedBottom(feed: HTMLDivElement) {
@@ -72,7 +71,17 @@ export default function ChatPage() {
   const router = useRouter();
   const [messages, setMessages] = useState<MessageRow[]>([]);
   const [streams, setStreams] = useState<StreamRow[]>([]);
-  const [selected, setSelected] = useState<MessageRow | null>(null);
+  const [selected, setSelected] = useState<ChatFeedMessage | null>(null);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) return;
+    function onEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open], .message-inspector')) setFocused(false);
+    }
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [focused]);
+
   const [tool, setTool] = useState<'filters' | 'extract' | null>(null);
   const [livePaused, setLivePaused] = useState(false);
   // Keep the rows being read stable even when the live buffer rolls over.
@@ -91,6 +100,11 @@ export default function ChatPage() {
     to: '',
   });
   const [extractError, setExtractError] = useState('');
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const value = Number(localStorage.getItem('live.usernameWidth'));
+    if (value >= 75 && value <= 210) setWidth(value);
+  }, []);
   const following = useRef(true);
   const renderedMessages = useRef(messages);
   const feedScrollRef = useRef<HTMLDivElement>(null);
@@ -112,27 +126,65 @@ export default function ChatPage() {
     (!search || [m.authorName, m.messageText, m.streamTitle, m.videoId]
       .some(value => value?.toLowerCase().includes(search))),
     [messageMatchesSelectedAuthors, search, selectedStreamId]);
+  const unreadIds = useRef(new Set<string>());
+  const [unread, setUnread] = useState(0);
+  useEffect(() => {
+    unreadIds.current.clear();
+    setUnread(0);
+  }, [reading, matches]);
+  useEffect(() => {
+    if (!reading) return;
+    const seen = new Set(reading.map(m => m.id));
+    for (const row of messages) {
+      if (!seen.has(row.id) && matches(row)) unreadIds.current.add(row.id);
+    }
+    setUnread(unreadIds.current.size);
+  }, [reading, messages, matches]);
+
   const visibleMessages = useMemo(
     () => (reading ?? messages).filter(matches),
     [reading, messages, matches],
   );
 
-  const load = useCallback(async () => {
+  const participants = new Set(visibleMessages.map(m => m.authorChannelId || m.authorId || m.authorName).filter(Boolean)).size;
+  const singleSource = streams.length === 1 && visibleMessages.every(m => m.streamId === streams[0]?.id);
+
+  const retryTimer = useRef<number | undefined>(undefined);
+  const load = useCallback(async function recover(delay = 2000) {
+    window.clearTimeout(retryTimer.current);
     const request = ++loadId.current;
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ pageSize: '250' });
     if (selectedStreamId) params.set('streamId', selectedStreamId);
-    params.set('pageSize', '200');
-    const data = await apiFetch<{ messages: MessageRow[] }>(`/messages?${params}`);
-    if (request === loadId.current) setMessages(data.messages.reverse());
+    try {
+      const data = await apiFetch<{ messages: MessageRow[] }>(`/messages?${params}`, { cache: 'no-store' });
+      if (request === loadId.current) setMessages(current => mergeFeed(current, data.messages));
+    } catch {
+      if (request === loadId.current) {
+        retryTimer.current = window.setTimeout(() => void recover(Math.min(delay * 2, 30000)), delay);
+      }
+    }
   }, [selectedStreamId]);
+  const onOpen = useCallback(() => {
+    if (!livePaused) void load();
+  }, [livePaused, load]);
 
   useEffect(() => {
     void apiFetch<{ streams: StreamRow[] }>('/streams').then((data) => setStreams(data.streams));
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    setMessages([]);
+    setLivePaused(false);
+  }, [selectedStreamId]);
+
+  useEffect(() => {
+    // Fall back to HTTP if the event stream is slow to connect.
+    if (!livePaused) retryTimer.current = window.setTimeout(() => void load(), 1500);
+    return () => {
+      ++loadId.current;
+      window.clearTimeout(retryTimer.current);
+    };
+  }, [load, livePaused]);
 
   useEffect(() => {
     const query = userQuery.trim();
@@ -202,10 +254,11 @@ export default function ChatPage() {
           following.current = false;
           setReading(renderedMessages.current);
         }
-        setMessages((current) => [...current.slice(-249), message]);
+        setMessages((current) => mergeFeed(current, [message]));
       },
       [livePaused, selectedStreamId],
     ),
+    onOpen,
   );
 
   useLayoutEffect(() => {
@@ -225,7 +278,7 @@ export default function ChatPage() {
     const feed = feedScrollRef.current;
     renderedMessages.current = reading ?? messages;
     if (feed && !reading && following.current) feed.scrollTop = feed.scrollHeight;
-  }, [visibleMessages, reading, messages]);
+  }, [visibleMessages, reading, messages, focused]);
 
   useLayoutEffect(() => {
     const feed = feedScrollRef.current;
@@ -245,7 +298,6 @@ export default function ChatPage() {
   }, []);
 
   const toggleDisplayPause = () => {
-    if (livePaused) void load();
     setLivePaused(!livePaused);
   };
 
@@ -296,6 +348,8 @@ export default function ChatPage() {
   return (
     <DashboardShell hideHeader mainClassName="max-w-none px-3 py-3 sm:px-4 lg:px-5">
       <div
+        data-focused={focused}
+        style={width ? { '--username-width': width + 'px' } as React.CSSProperties : undefined}
         className="app-live-chat-page flex min-w-0 flex-col gap-1"
         onKeyDown={(event) => {
           if (event.key === 'Escape') setTool(null);
@@ -353,8 +407,30 @@ export default function ChatPage() {
             {livePaused ? <Play size={16} /> : <Pause size={16} />}
             <span className="hidden sm:inline">{livePaused ? 'Resume' : 'Pause'}</span>
           </button>
+          <button
+            type="button"
+            className="chat-tool focus-toggle shrink-0"
+            aria-label={focused ? 'Exit focus mode' : 'Focus mode'}
+            title={focused ? 'Exit focus mode (Esc)' : 'Focus mode'}
+            onClick={() => {
+              setTool(null);
+              setSelected(null);
+              setFocused(current => !current);
+            }}
+          >
+            {focused ? <Minimize size={17} aria-hidden /> : <Maximize size={17} aria-hidden />}
+          </button>
         </div>
         <div className="ledger-streams" role="group" aria-label="Filter by stream">
+          {singleSource ? (
+            <div className="feed-summary">
+              <Radio size={17} aria-hidden />
+              <strong className="truncate">{streams[0]?.title || streams[0]?.videoId}</strong>
+              <span title="Distinct participants in the visible message list">
+                <UsersRound size={15} aria-hidden /> {participants} {participants === 1 ? 'participant' : 'participants'}
+              </span>
+            </div>
+          ) : <>
           <button type="button" aria-pressed={!selectedStreamId} onClick={() => setSelectedStreamId('')}>
             All streams
           </button>
@@ -365,9 +441,17 @@ export default function ChatPage() {
               <span className="truncate">{s.title || s.videoId}</span>
             </button>
           ))}
+          </>}
         </div>
         <div id="chat-filters" hidden={tool !== 'filters'} className="app-live-chat-controls">
-          {' '}
+          <label className="mb-3 flex items-center gap-3 text-xs">
+            Username width
+            <select className="rounded-md border bg-transparent px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+              value={width} onChange={e => { setWidth(Number(e.target.value)); localStorage.setItem('live.usernameWidth', e.target.value); }}>
+              <option value={0}>Automatic</option>
+              {[80,100,120,140,160,180,200].map(n => <option key={n} value={n}>{n} px</option>)}
+            </select>
+          </label>
           <div className="grid min-w-0 gap-3 sm:grid-cols-2">
             <label className="grid min-w-0 content-start gap-2">
               <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
@@ -534,16 +618,15 @@ export default function ChatPage() {
         </div>
         <ChatFeed
           title="Live Chat"
-          ledger
           live={!livePaused}
           showHeader={false}
           compact
           density="tight"
           messages={visibleMessages}
-          onMessageClick={(message) => setSelected(message as MessageRow)}
+          onInspect={setSelected}
           bodyRef={feedScrollRef}
           onBodyScroll={handleFeedScroll}
-          className={clsx("app-live-chat-feed min-h-0 flex-1 rounded-xl", selectedStreamId && "single-stream")}
+          className={clsx("app-live-chat-feed min-h-0 flex-1 rounded-xl", (selectedStreamId || singleSource) && "single-stream")}
           bodyClassName="h-full px-3 py-3 pb-10 sm:px-4"
           emptyText={
             search ? 'No matching messages in the recent feed' : selectedAuthors.length > 0
@@ -559,15 +642,14 @@ export default function ChatPage() {
                   className="pointer-events-auto absolute bottom-4 left-1/2 inline-flex -translate-x-1/2 items-center gap-2 rounded-full border border-blue-400/30 bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-blue-950/40 transition hover:bg-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-300"
                 >
                   <ArrowDown size={14} />
-                  Latest
+                  Latest {unread > 0 && <span className="unread-count" aria-label={unread + " unread"}>{unread}</span>}
                 </button>
               ) : null}
             </>
           }
         />
+        {selected ? <MessageInspector messages={visibleMessages} onSelect={setSelected} message={selected} onClose={() => setSelected(null)} /> : null}
       </div>
-
-      {selected ? <MessageInspector message={selected} onClose={() => setSelected(null)} /> : null}
     </DashboardShell>
   );
 }
@@ -591,273 +673,4 @@ function SmallAuthorAvatar({ author, size = 'md' }: { author: ChatAuthor; size?:
       {Array.from(author.displayName.replace(/^@/, '').trim())[0]?.toUpperCase() ?? '?'}
     </span>
   );
-}
-
-function MessageInspector({ message, onClose }: { message: MessageRow; onClose: () => void }) {
-  const channelUrl = getPublicChannelUrl(message);
-  const [copyStatus, setCopyStatus] = useState('Copy ID');
-  const badges = getVisibleBadges(message);
-  const streamLabel = message.streamTitle ?? message.videoId;
-
-  return (
-    <aside className="fixed inset-y-0 right-0 z-50 w-full max-w-lg border-l border-slate-800 bg-[#070b12] text-slate-100 shadow-[0_24px_80px_rgba(2,6,23,0.55)]">
-      <div className="flex h-16 items-center justify-between border-b border-white/10 px-5">
-        <div>
-          <h2 className="text-base font-semibold">Message Inspector</h2>
-          <p className="text-xs text-slate-400">Clean view of the selected chat message</p>
-        </div>
-        <Button
-          variant="ghost"
-          className="h-8 w-8 p-0 text-slate-200 hover:bg-white/10"
-          aria-label="Close"
-          onClick={onClose}
-        >
-          <X size={16} />
-        </Button>
-      </div>
-
-      <div className="h-[calc(100%-4rem)] space-y-4 overflow-y-auto p-4 sm:p-5">
-        <InspectorSection icon={<UserRound size={17} />} title="User">
-          <div className="flex items-start gap-4">
-            <Avatar name={message.authorName} url={message.authorAvatarUrl} />
-            <div className="min-w-0 flex-1">
-              <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Channel Username
-              </div>
-              <div className="mt-1 break-words text-base font-medium text-[#b6c4d6]">
-                {message.authorName}
-              </div>
-              {message.authorChannelId ? (
-                <div className="mt-2 text-xs text-slate-400">
-                  <div className="text-emerald-300">Channel ID confirmed</div>
-                  <code className="select-all break-all">{message.authorChannelId}</code>
-                  <button type="button" className="ml-2 inline-flex items-center gap-1 text-blue-300" onClick={async () => {
-                    try { await navigator.clipboard.writeText(message.authorChannelId!); setCopyStatus('Copied'); }
-                    catch { setCopyStatus('Select ID to copy'); }
-                  }}><Copy size={12}/>{copyStatus}</button>
-                </div>
-              ) : <div className="mt-2 text-xs text-slate-400">Channel ID unresolved</div>}
-            </div>
-          </div>
-
-          <div className="mt-4">
-            <div className="mb-2 text-xs font-medium uppercase tracking-wide text-slate-500">
-              Badges
-            </div>
-            {badges.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
-                {badges.map((badge) => (
-                  <span
-                    key={badge}
-                    className="rounded-md bg-violet-500/20 px-2.5 py-1 text-xs font-semibold text-violet-100"
-                  >
-                    {badge}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <div className="text-sm text-slate-400">No public badges visible.</div>
-            )}
-          </div>
-        </InspectorSection>
-
-        <InspectorSection icon={<MessageCircle size={17} />} title="Message">
-          <ChatFeed title="Message" messages={[message]} compact showHeader={false} contextButton />
-        </InspectorSection>
-
-        <InspectorSection icon={<Clock3 size={17} />} title="Message Information">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <InfoTile
-              label="Message Time"
-              value={formatMessageTime(message.capturedAt)}
-              helper={formatDate(message.capturedAt)}
-            />
-            <InfoTile label="Message Type" value={friendlyMessageType(message)} />
-            <InfoTile
-              label="Stream"
-              value={streamLabel}
-              helper={message.streamTitle ? message.videoId : undefined}
-              wide
-            />
-          </div>
-        </InspectorSection>
-
-        <InspectorSection title="Channel">
-          {channelUrl ? (
-            <a
-              href={channelUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-semibold text-white transition hover:bg-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-400"
-            >
-              <ExternalLink size={16} />
-              Open YouTube Channel
-            </a>
-          ) : (
-            <div>
-              <button
-                type="button"
-                disabled
-                className="inline-flex h-11 w-full cursor-not-allowed items-center justify-center gap-2 rounded-md border border-white/10 bg-white/[0.03] px-4 text-sm font-semibold text-slate-500"
-              >
-                <Link2Off size={16} />
-                Open YouTube Channel
-              </button>
-              <p className="mt-2 text-center text-xs text-slate-500">Channel link unavailable.</p>
-            </div>
-          )}
-        </InspectorSection>
-      </div>
-    </aside>
-  );
-}
-
-function InspectorSection({
-  title,
-  icon,
-  children,
-}: {
-  title: string;
-  icon?: React.ReactNode | undefined;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="rounded-2xl border border-white/10 bg-slate-900/70 p-4 shadow-[0_18px_44px_rgba(0,0,0,0.22)]">
-      <div className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-100">
-        {icon ? <span className="text-blue-300">{icon}</span> : null}
-        {title}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-function InfoTile({
-  label,
-  value,
-  helper,
-  wide = false,
-}: {
-  label: string;
-  value: string;
-  helper?: string | undefined;
-  wide?: boolean;
-}) {
-  return (
-    <div
-      className={clsx('rounded-xl border border-white/10 bg-black/20 p-3', wide && 'sm:col-span-2')}
-    >
-      <div className="text-xs font-medium uppercase tracking-wide text-slate-500">{label}</div>
-      <div className="mt-1 break-words text-sm font-semibold text-slate-100">{value}</div>
-      {helper ? <div className="mt-1 break-words text-xs text-slate-500">{helper}</div> : null}
-    </div>
-  );
-}
-
-function Avatar({ name, url }: { name: string; url?: string | null }) {
-  if (url) {
-    return (
-      <img src={url} alt="" className="h-16 w-16 rounded-2xl object-cover ring-1 ring-white/10" />
-    );
-  }
-
-  return (
-    <span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-violet-600 text-xl font-semibold text-white ring-1 ring-white/10">
-      {name.trim().charAt(0).toUpperCase() || '?'}
-    </span>
-  );
-}
-
-function getMessageParts(message: MessageRow): MessagePart[] {
-  if (!isRecord(message.rawPayload)) return [];
-  const parts = message.rawPayload.messageParts;
-  if (!Array.isArray(parts)) return [];
-
-  return parts
-    .map((part): MessagePart | null => {
-      if (!isRecord(part)) return null;
-      const type = part.type === 'emoji' ? 'emoji' : 'text';
-      const text = typeof part.text === 'string' ? part.text : '';
-      if (!text && type !== 'emoji') return null;
-
-      return {
-        type,
-        text: text || '[emoji]',
-        alt: typeof part.alt === 'string' ? part.alt : null,
-        src: typeof part.src === 'string' ? part.src : null,
-      };
-    })
-    .filter((part): part is MessagePart => Boolean(part));
-}
-
-function getVisibleBadges(message: MessageRow) {
-  if (!Array.isArray(message.badges)) return [];
-  const labels = new Set<string>();
-
-  for (const badge of message.badges) {
-    if (!isRecord(badge)) continue;
-    const label = typeof badge.label === 'string' && badge.label.trim() ? badge.label.trim() : null;
-    const type = typeof badge.type === 'string' && badge.type.trim() ? badge.type.trim() : null;
-    if (label) labels.add(label);
-    else if (type) labels.add(type.charAt(0).toUpperCase() + type.slice(1));
-  }
-
-  return Array.from(labels);
-}
-
-function getPublicChannelUrl(message: MessageRow) {
-  if (message.authorChannelId) return 'https://www.youtube.com/channel/' + encodeURIComponent(message.authorChannelId);
-  if (!isRecord(message.rawPayload)) return youtubeHandleUrl(message.authorName);
-  const rawAuthorUrl = message.rawPayload.rawAuthorUrl;
-  if (typeof rawAuthorUrl !== 'string' || !rawAuthorUrl.trim())
-    return youtubeHandleUrl(message.authorName);
-
-  try {
-    const parsed = new URL(rawAuthorUrl, 'https://www.youtube.com');
-    const host = parsed.hostname.replace(/^www\./, '');
-    const isYoutube = host === 'youtube.com' || host === 'm.youtube.com';
-    const isChannelPath =
-      parsed.pathname.startsWith('/channel/') ||
-      parsed.pathname.startsWith('/@') ||
-      parsed.pathname.startsWith('/c/') ||
-      parsed.pathname.startsWith('/user/');
-
-    if (!isYoutube || !isChannelPath) return youtubeHandleUrl(message.authorName);
-    return `https://www.youtube.com${parsed.pathname}`;
-  } catch {
-    return youtubeHandleUrl(message.authorName);
-  }
-}
-
-function youtubeHandleUrl(authorName: string) {
-  if (!authorName.trim().startsWith('@')) return null;
-  const handle = authorName.trim().replace(/^@+/, '');
-  if (!handle) return null;
-  return `https://www.youtube.com/@${encodeURIComponent(handle)}`;
-}
-
-function friendlyMessageType(message: MessageRow) {
-  const type = message.messageType.toUpperCase();
-  if (type === 'SUPERCHAT')
-    return message.amount
-      ? `Super Chat (${message.currency ?? ''}${message.amount})`
-      : 'Super Chat';
-  if (type === 'MEMBERSHIP') return 'Membership';
-  if (type === 'PINNED') return 'Pinned';
-  if (type === 'MODERATOR') return 'Moderator';
-  if (type === 'OWNER') return 'Owner';
-  if (type === 'SYSTEM') return 'System';
-
-  const parts = getMessageParts(message);
-  if (parts.length > 0 && parts.every((part) => part.type === 'emoji')) return 'Emoji';
-  return 'Text';
-}
-
-function formatMessageTime(value: string) {
-  return formatTime(value);
-}
-
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

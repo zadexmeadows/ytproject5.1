@@ -38,16 +38,25 @@ exportsRouter.post(
       data
     });
 
-    await exportQueue.add(
-      `export:${job.id}`,
-      { exportJobId: job.id },
-      {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-        removeOnComplete: 1000,
-        removeOnFail: 5000
-      },
-    );
+    try {
+      await exportQueue.add(
+        `export:${job.id}`,
+        { exportJobId: job.id },
+        {
+          jobId: `export-${job.id}`,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: 1000,
+          removeOnFail: 5000
+        },
+      );
+    } catch (error) {
+      await prisma.exportJob.updateMany({
+        where: { id: job.id, status: 'PENDING' },
+        data: { status: 'FAILED', errorMessage: 'Could not enqueue export' }
+      });
+      throw error;
+    }
 
     await auditLog(req, 'export.requested', {
       entityType: 'export_job',
@@ -79,7 +88,7 @@ exportsRouter.delete(
     }
 
     for (const job of jobs) {
-      await exportQueue.remove(`export:${job.id}`).catch(() => undefined);
+      await exportQueue.remove(`export-${job.id}`).catch(() => undefined);
       if (!job.filePath) continue;
 
       const absolutePath = path.resolve(job.filePath);

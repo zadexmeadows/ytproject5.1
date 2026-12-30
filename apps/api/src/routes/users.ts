@@ -1,15 +1,28 @@
 import { Router } from 'express';
-import { Prisma, prisma } from '@ytbot/db';
+import { Prisma, prisma, sessionWindows } from '@ytbot/db';
 import { userUpdateCreateSchema } from '@ytbot/shared';
 import { auditLog } from '../lib/audit';
 import { ApiError, asyncHandler, validateBody } from '../lib/http';
 
 export const usersRouter = Router();
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_GROUPED_AUTHORS = 10;
-const GROUPED_MESSAGE_LIMIT = 500;
-const SESSION_GAP_MINUTES = 30;
+// Share in-flight reads and keep a bounded, short-lived cache of profile data.
+function cached<T>(read: (ids: string[], options: UserIntelligenceOptions) => Promise<T>) {
+  const entries = new Map<string, { until: number; data: Promise<T> }>();
+  return (ids: string[], options: UserIntelligenceOptions) => {
+    const key = JSON.stringify([ids, options.primaryAuthorId, options.streamId, options.from, options.to]);
+    const hit = entries.get(key);
+    if (hit && hit.until > Date.now()) return hit.data;
+    if (entries.size >= 100) entries.delete(entries.keys().next().value!);
+    const data = read(ids, options);
+    entries.set(key, { until: Date.now() + 15000, data });
+    void data.catch(() => { if (entries.get(key)?.data === data) entries.delete(key); });
+    return data;
+  };
+}
+
 const DEFAULT_SESSION_PAGE_SIZE = 25;
 const MAX_SESSION_PAGE_SIZE = 100;
 const DEFAULT_SESSION_MESSAGE_PAGE_SIZE = 200;
@@ -220,12 +233,10 @@ usersRouter.get(
     const page = parsePositiveInt(req.query.page, 1);
     const pageSize = Math.min(parsePositiveInt(req.query.pageSize, DEFAULT_SESSION_PAGE_SIZE), MAX_SESSION_PAGE_SIZE);
     const offset = (page - 1) * pageSize;
-    const fromClause = from ? Prisma.sql`AND captured_at >= ${from}` : Prisma.sql``;
-    const toClause = to ? Prisma.sql`AND captured_at <= ${to}` : Prisma.sql``;
-    const streamClause = streamId ? Prisma.sql`AND stream_id = ${streamId}::uuid` : Prisma.sql``;
-
+    const windows = sessionWindows([authorId], { from, to, streamId });
     const rows = await prisma.$queryRaw<
       Array<{
+        sessionCount: number;
         sessionNumber: number;
         streamId: string;
         videoId: string;
@@ -237,86 +248,23 @@ usersRouter.get(
         preview: string | null;
       }>
     >`
-      WITH ordered AS (
-        SELECT
-          id,
-          stream_id,
-          captured_at,
-          message_text,
-          CASE
-            WHEN lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) IS NULL THEN 1
-            WHEN stream_id IS DISTINCT FROM lag(stream_id) OVER (ORDER BY captured_at ASC, id ASC) THEN 1
-            WHEN captured_at - lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) >= (${SESSION_GAP_MINUTES} * interval '1 minute') THEN 1
-            ELSE 0
-          END AS starts_new_session
-        FROM chat_messages
-        WHERE author_id = ${authorId}::uuid
-        ${fromClause}
-        ${toClause}
-        ${streamClause}
-      ),
-      numbered AS (
-        SELECT
-          id,
-          stream_id,
-          captured_at,
-          message_text,
-          SUM(starts_new_session) OVER (ORDER BY captured_at ASC, id ASC)::int AS session_number
-        FROM ordered
-      ),
-      grouped AS (
-        SELECT
-          session_number AS "sessionNumber",
-          (ARRAY_AGG(stream_id ORDER BY captured_at ASC, id ASC))[1]::text AS "streamId",
-          MIN(captured_at) AS "startAt",
-          MAX(captured_at) AS "endAt",
-          EXTRACT(EPOCH FROM (MAX(captured_at) - MIN(captured_at)))::int AS "durationSeconds",
-          COUNT(*)::int AS "totalMessages",
-          (ARRAY_AGG(NULLIF(message_text, '') ORDER BY captured_at ASC, id ASC))[1] AS preview
-        FROM numbered
-        GROUP BY session_number
-      )
-      SELECT
-        grouped.*,
-        streams.video_id AS "videoId",
-        streams.title AS "streamTitle"
-      FROM grouped
-      INNER JOIN streams ON streams.id = grouped."streamId"::uuid
-      ORDER BY grouped."sessionNumber" DESC
-      LIMIT ${pageSize}
-      OFFSET ${offset}
+      SELECT w.session_number AS "sessionNumber", w.stream_id AS "streamId",
+        w.start_at AS "startAt", w.end_at AS "endAt", w.duration_seconds AS "durationSeconds",
+        w.total_messages AS "totalMessages", s.video_id AS "videoId", s.title AS "streamTitle",
+        (SELECT NULLIF(m.message_text, '') FROM chat_messages m
+          WHERE m.author_id = w.author_id AND m.stream_id = w.stream_id AND m.captured_at = w.start_at
+          ORDER BY m.id LIMIT 1) AS preview,
+        COUNT(*) OVER ()::int AS "sessionCount"
+      FROM (${windows}) w JOIN streams s ON s.id = w.stream_id
+      ORDER BY w.session_number DESC LIMIT ${pageSize} OFFSET ${offset}
     `;
-
-    const countRows = await prisma.$queryRaw<Array<{ count: number }>>`
-      WITH ordered AS (
-        SELECT
-          id,
-          stream_id,
-          captured_at,
-          CASE
-            WHEN lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) IS NULL THEN 1
-            WHEN stream_id IS DISTINCT FROM lag(stream_id) OVER (ORDER BY captured_at ASC, id ASC) THEN 1
-            WHEN captured_at - lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) >= (${SESSION_GAP_MINUTES} * interval '1 minute') THEN 1
-            ELSE 0
-          END AS starts_new_session
-        FROM chat_messages
-        WHERE author_id = ${authorId}::uuid
-        ${fromClause}
-        ${toClause}
-        ${streamClause}
-      ),
-      numbered AS (
-        SELECT
-          SUM(starts_new_session) OVER (ORDER BY captured_at ASC, id ASC)::int AS session_number
-        FROM ordered
-      )
-      SELECT COUNT(DISTINCT session_number)::int AS count
-      FROM numbered
-    `;
+    const totalSessions = rows[0]?.sessionCount ?? (offset
+      ? (await prisma.$queryRaw<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM (${windows}) w`)[0]?.count
+      : 0);
 
     res.json({
-      sessions: rows,
-      totalSessions: countRows[0]?.count ?? 0,
+      sessions: rows.map(({ sessionCount, ...session }) => session),
+      totalSessions,
       page,
       pageSize
     });
@@ -360,25 +308,91 @@ usersRouter.get(
       }
     };
 
-    const [messages, total] = await Promise.all([
+    const after = parseOptionalDate(req.query.after);
+    const ids = typeof req.query.ids === 'string' ? req.query.ids.split(',') : [];
+    if ((req.query.after && !after) || ids.length > 100 || ids.some(id => !UUID_PATTERN.test(id))) {
+      res.status(400).json({ error: 'Invalid session cursor', code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const orderBy: Prisma.ChatMessageOrderByWithRelationInput[] = [{ capturedAt: 'asc' }, { id: 'asc' }];
+    if (req.query.idsOnly === '1') {
+      const rows = await prisma.chatMessage.findMany({ where, orderBy, select: { id: true } });
+      res.json({ ids: rows.map(row => row.id) });
+      return;
+    }
+    const [messages, total] = await prisma.$transaction([
       prisma.chatMessage.findMany({
-        where,
-        orderBy: [{ capturedAt: 'asc' }, { id: 'asc' }],
+        where: {
+          ...where,
+          ...(after ? { AND: { capturedAt: { gt: after } } } : {}),
+          ...(ids.length ? { id: { in: ids } } : {})
+        },
+        orderBy,
         skip: (page - 1) * pageSize,
-        take: pageSize,
+        take: pageSize + 1,
         include: { stream: true, author: true }
       }),
       prisma.chatMessage.count({ where })
-    ]);
+    ], { isolationLevel: 'RepeatableRead' });
 
     res.json({
-      messages,
+      messages: messages.slice(0, pageSize),
+      hasMore: messages.length > pageSize,
       total,
       page,
       pageSize
     });
   }),
 );
+
+usersRouter.get('/:authorId/summary', asyncHandler(async (req, res) => {
+  const authorId = String(req.params.authorId);
+  if (!UUID_PATTERN.test(authorId)) throw new ApiError(400, 'Invalid participant', 'VALIDATION_ERROR');
+  const [total, watch] = await Promise.all([
+    prisma.chatMessage.count({ where: { authorId, stream: { deletedAt: null } } }),
+    prisma.userUpdateWatch.findFirst({ where: { authorId, userId: req.session.user!.id }, select: { id: true } })
+  ]);
+  res.json({ total, tracked: !!watch });
+}));
+
+const activity = cached(async ([id], options) => {
+  const windows = await getPrimaryTimelineWindows(id!, options);
+  if (!windows.length) return null;
+  const rows = await prisma.$queryRaw<{ hour: number; count: number; days: number; stream: string }[]>`
+    WITH activity AS (
+      SELECT m.stream_id, m.captured_at AT TIME ZONE 'Asia/Karachi' AS local_time
+      FROM chat_messages m JOIN streams s ON s.id = m.stream_id AND s.deleted_at IS NULL
+      WHERE m.author_id = ${id}::uuid
+        ${options.streamId ? Prisma.sql`AND m.stream_id = ${options.streamId}::uuid` : Prisma.empty}
+        ${options.from ? Prisma.sql`AND m.captured_at >= ${options.from}` : Prisma.empty}
+        ${options.to ? Prisma.sql`AND m.captured_at <= ${options.to}` : Prisma.empty}
+    )
+    SELECT EXTRACT(HOUR FROM local_time)::int AS hour, count(*)::int AS count,
+      (SELECT count(DISTINCT local_time::date)::int FROM activity) AS days,
+      (SELECT COALESCE(NULLIF(s.title, ''), s.video_id) FROM activity a JOIN streams s ON s.id=a.stream_id
+       GROUP BY s.id ORDER BY count(*) DESC, s.id LIMIT 1) AS stream
+    FROM activity GROUP BY 1 ORDER BY 2 DESC, 1
+  `;
+  if (!rows[0]) return null;
+  const hours = Array<number>(24).fill(0);
+  for (const row of rows) hours[row.hour] = row.count;
+  return {
+    sessions: windows.length, days: rows[0].days, hours, peak: rows[0].hour, stream: rows[0].stream,
+    last: windows.at(-1)!.endAt,
+    average: Math.round(windows.reduce((n,w) => n + w.endAt.getTime() - w.startAt.getTime(), 0) / windows.length / 1000)
+  };
+});
+
+usersRouter.get('/:authorId/activity', asyncHandler(async (req, res) => {
+  const id = String(req.params.authorId);
+  const streamId = String(req.query.streamId ?? '');
+  if (!UUID_PATTERN.test(id) || (streamId && !UUID_PATTERN.test(streamId))) {
+    throw new ApiError(400, 'Invalid participant or stream', 'VALIDATION_ERROR');
+  }
+  res.json(await activity([id], {
+    ...(streamId ? { streamId } : {}), from: parseOptionalDate(req.query.from), to: parseOptionalDate(req.query.to)
+  }));
+}));
 
 usersRouter.get(
   '/:authorId/intelligence',
@@ -423,11 +437,13 @@ interface UserIntelligenceOptions {
 }
 
 interface TimelineWindow {
+  streamId: string;
   startAt: Date;
   endAt: Date;
 }
 
 interface LatestUserSession {
+  stream: string;
   authorId: string;
   startAt: Date;
   endAt: Date;
@@ -468,70 +484,14 @@ async function getUserUpdateRows(userId: string) {
 
 async function getLatestUserSessions(authorIds: string[]) {
   if (authorIds.length === 0) return [];
-  const authorIdSql = Prisma.join(authorIds.map((authorId) => Prisma.sql`${authorId}::uuid`));
-
   return prisma.$queryRaw<LatestUserSession[]>`
-    WITH ordered AS (
-      SELECT
-        author_id,
-        id,
-        captured_at,
-        CASE
-          WHEN lag(captured_at) OVER (
-            PARTITION BY author_id
-            ORDER BY captured_at ASC, id ASC
-          ) IS NULL THEN 1
-          WHEN captured_at - lag(captured_at) OVER (
-            PARTITION BY author_id
-            ORDER BY captured_at ASC, id ASC
-          ) >= (${SESSION_GAP_MINUTES} * interval '1 minute') THEN 1
-          ELSE 0
-        END AS starts_new_session
-      FROM chat_messages
-      WHERE author_id IN (${authorIdSql})
-    ),
-    numbered AS (
-      SELECT
-        author_id,
-        captured_at,
-        SUM(starts_new_session) OVER (
-          PARTITION BY author_id
-          ORDER BY captured_at ASC, id ASC
-        )::int AS session_number
-      FROM ordered
-    ),
-    grouped AS (
-      SELECT
-        author_id AS "authorId",
-        session_number,
-        MIN(captured_at) AS "startAt",
-        MAX(captured_at) AS "endAt",
-        EXTRACT(EPOCH FROM (MAX(captured_at) - MIN(captured_at)))::int AS "durationSeconds",
-        COUNT(*)::int AS "totalMessages"
-      FROM numbered
-      GROUP BY author_id, session_number
-    ),
-    ranked AS (
-      SELECT
-        *,
-        ROW_NUMBER() OVER (
-          PARTITION BY "authorId"
-          ORDER BY "endAt" DESC, session_number DESC
-        ) AS session_rank
-      FROM grouped
-    )
-    SELECT
-      "authorId",
-      "startAt",
-      "endAt",
-      "durationSeconds",
-      "totalMessages"
-    FROM ranked
-    WHERE session_rank = 1
+    SELECT DISTINCT ON (author_id) COALESCE(NULLIF(s.title, ''), s.video_id) AS stream, author_id AS "authorId", start_at AS "startAt", end_at AS "endAt",
+      duration_seconds AS "durationSeconds", total_messages AS "totalMessages"
+    FROM (${sessionWindows(authorIds)}) w JOIN streams s ON s.id = w.stream_id ORDER BY author_id, session_number DESC
   `;
 }
 
-async function getUserIntelligence(authorIds: string[], options: UserIntelligenceOptions = {}) {
+const getUserIntelligence = cached(async (authorIds, options) => {
   const primaryAuthorId = options.primaryAuthorId ?? authorIds[0];
   if (!primaryAuthorId) {
     return {
@@ -539,10 +499,7 @@ async function getUserIntelligence(authorIds: string[], options: UserIntelligenc
       totalMessages: 0,
       firstSeen: null,
       lastSeen: null,
-      streams: [],
-      timeline: [],
-      mostUsedWords: [],
-      messages: []
+      streams: []
     };
   }
 
@@ -572,82 +529,34 @@ async function getUserIntelligence(authorIds: string[], options: UserIntelligenc
       totalMessages: 0,
       firstSeen: null,
       lastSeen: null,
-      streams: [],
-      timeline: [],
-      mostUsedWords: [],
-      messages: []
+      streams: []
     };
   }
 
   const firstWindow = primaryWindows[0];
   const lastWindow = primaryWindows[primaryWindows.length - 1];
-  const timelineWhere = primaryTimelineWhere(primaryWindows);
+  // A participant's own totals need no OR clause per session.
+  const timelineWhere = authorIds.length === 1
+    ? { stream: { deletedAt: null }, capturedAt: { gte: firstWindow!.startAt, lte: lastWindow!.endAt } }
+    : primaryTimelineWhere(primaryWindows);
   const where: Prisma.ChatMessageWhereInput = {
     authorId: { in: authorIds },
     ...(options.streamId ? { streamId: options.streamId } : {}),
     ...timelineWhere
   };
-  const authorIdSql = Prisma.join(authorIds.map((authorId) => Prisma.sql`${authorId}::uuid`));
-  const streamClause = options.streamId ? Prisma.sql`AND stream_id = ${options.streamId}::uuid` : Prisma.sql``;
-  const timelineValues = Prisma.join(
-    primaryWindows.map((window) => Prisma.sql`(${window.startAt}::timestamptz, ${window.endAt}::timestamptz)`),
-  );
-
-  const [totalMessages, messages, streamGroups, timeline] = await Promise.all([
-    prisma.chatMessage.count({ where }),
-    prisma.chatMessage.findMany({
-      where,
-      orderBy: [{ capturedAt: 'desc' }, { id: 'desc' }],
-      take: GROUPED_MESSAGE_LIMIT,
-      include: { stream: true, author: true }
-    }),
-    prisma.chatMessage.groupBy({
-      by: ['streamId', 'videoId'],
-      where,
-      _count: { streamId: true },
-      orderBy: { _count: { streamId: 'desc' } }
-    }),
-    prisma.$queryRaw<Array<{ bucket: Date; count: number }>>`
-      WITH primary_windows(start_at, end_at) AS (
-        VALUES ${timelineValues}
-      )
-      SELECT date_trunc('minute', captured_at) AS bucket, COUNT(*)::int AS count
-      FROM chat_messages
-      WHERE author_id IN (${authorIdSql})
-      ${streamClause}
-      AND EXISTS (
-        SELECT 1
-        FROM primary_windows
-        WHERE captured_at >= start_at
-          AND captured_at <= end_at
-      )
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `.catch(() => [])
-  ]);
-
-  const words = new Map<string, number>();
-  for (const message of messages) {
-    for (const word of message.messageText.toLowerCase().match(/[a-z0-9_#@]{3,}/g) ?? []) {
-      words.set(word, (words.get(word) ?? 0) + 1);
-    }
-  }
-  const streams = await attachStreamTitles(streamGroups);
-
+  const streamGroups = await prisma.chatMessage.groupBy({
+    by: ['streamId', 'videoId'], where,
+    _count: { streamId: true },
+    orderBy: { _count: { streamId: 'desc' } }
+  });
   return {
     authors: orderedAuthors,
-    totalMessages,
+    totalMessages: streamGroups.reduce((sum, row) => sum + row._count.streamId, 0),
     firstSeen: firstWindow?.startAt ?? null,
     lastSeen: lastWindow?.endAt ?? null,
-    streams,
-    timeline,
-    mostUsedWords: Array.from(words.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 30)
-      .map(([word, count]) => ({ word, count })),
-    messages
+    streams: await attachStreamTitles(streamGroups)
   };
-}
+});
 
 async function getUserIntelligenceMessagePage(authorIds: string[], options: UserIntelligenceOptions) {
   const primaryAuthorId = options.primaryAuthorId ?? authorIds[0];
@@ -665,7 +574,7 @@ async function getUserIntelligenceMessagePage(authorIds: string[], options: User
   };
   const authorIdSql = Prisma.join(authorIds.map((authorId) => Prisma.sql`${authorId}::uuid`));
   const timelineValues = Prisma.join(
-    windows.map((window) => Prisma.sql`(${window.startAt}::timestamptz, ${window.endAt}::timestamptz)`),
+    windows.map((window) => Prisma.sql`(${window.startAt}::timestamptz, ${window.endAt}::timestamptz, ${window.streamId}::uuid)`),
   );
   const streamClause = options.streamId ? Prisma.sql`AND stream_id = ${options.streamId}::uuid` : Prisma.sql``;
   const orderWindowSeconds = options.orderWindowSeconds ?? 0;
@@ -677,8 +586,9 @@ async function getUserIntelligenceMessagePage(authorIds: string[], options: User
       ${streamClause}
       AND EXISTS (
         SELECT 1
-        FROM (VALUES ${timelineValues}) AS primary_windows(start_at, end_at)
-        WHERE chat_messages.captured_at >= primary_windows.start_at
+        FROM (VALUES ${timelineValues}) AS primary_windows(start_at, end_at, source_id)
+        WHERE chat_messages.stream_id = primary_windows.source_id
+          AND chat_messages.captured_at >= primary_windows.start_at
           AND chat_messages.captured_at <= primary_windows.end_at
       )
     ORDER BY
@@ -704,46 +614,21 @@ async function getUserIntelligenceMessagePage(authorIds: string[], options: User
   return { messages, total, page, pageSize };
 }
 
-async function getPrimaryTimelineWindows(primaryAuthorId: string, options: UserIntelligenceOptions) {
-  const streamClause = options.streamId ? Prisma.sql`AND stream_id = ${options.streamId}::uuid` : Prisma.sql``;
-  const fromClause = options.from ? Prisma.sql`AND captured_at >= ${options.from}` : Prisma.sql``;
-  const toClause = options.to ? Prisma.sql`AND captured_at <= ${options.to}` : Prisma.sql``;
-
-  return prisma.$queryRaw<TimelineWindow[]>`
-    WITH ordered AS (
-      SELECT
-        id,
-        captured_at,
-        CASE
-          WHEN lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) IS NULL THEN 1
-          WHEN captured_at - lag(captured_at) OVER (ORDER BY captured_at ASC, id ASC) >= (${SESSION_GAP_MINUTES} * interval '1 minute') THEN 1
-          ELSE 0
-        END AS starts_new_session
-      FROM chat_messages
-      WHERE author_id = ${primaryAuthorId}::uuid
-      ${streamClause}
-      ${fromClause}
-      ${toClause}
-    ),
-    numbered AS (
-      SELECT
-        id,
-        captured_at,
-        SUM(starts_new_session) OVER (ORDER BY captured_at ASC, id ASC)::int AS session_number
-      FROM ordered
-    )
-    SELECT
-      MIN(captured_at) AS "startAt",
-      MAX(captured_at) AS "endAt"
-    FROM numbered
-    GROUP BY session_number
-    ORDER BY "startAt" ASC
-  `;
+function getPrimaryTimelineWindows(id: string, options: UserIntelligenceOptions) {
+  return cachedWindows([id], { ...options, primaryAuthorId: id });
 }
+
+const cachedWindows = cached(async (ids, options) => {
+  return prisma.$queryRaw<TimelineWindow[]>`
+    SELECT stream_id AS "streamId", start_at AS "startAt", end_at AS "endAt"
+    FROM (${sessionWindows(ids, options)}) w ORDER BY session_number
+  `;
+});
 
 function primaryTimelineWhere(windows: TimelineWindow[]): Pick<Prisma.ChatMessageWhereInput, 'OR'> {
   return {
     OR: windows.map((window) => ({
+      streamId: window.streamId,
       capturedAt: {
         gte: window.startAt,
         lte: window.endAt
